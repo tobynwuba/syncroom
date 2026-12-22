@@ -1,0 +1,3 @@
+#!/bin/zsh
+# LaunchAgent wrapper for the BlackHole 2ch -> spotify.pipe bridge.
+exec /usr/bin/python3 /Users/YOUR_USER/audio/owntone/bin/blackhole-to-pipe.py

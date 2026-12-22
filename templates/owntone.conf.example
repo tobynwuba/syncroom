@@ -1,0 +1,66 @@
+# OwnTone 29.4 example config for the syncroom stack.
+# Copy to ~/audio/owntone/etc/owntone.conf and replace YOUR_USER and the speaker
+# names with your own (names are the ones OwnTone reports for each output).
+general {
+	uid = "YOUR_USER"
+	logfile = "/Users/YOUR_USER/audio/owntone/var/log/owntone.log"
+	loglevel = "info"
+	db_path = "/Users/YOUR_USER/audio/owntone/var/cache/owntone/songs3.db"
+	db_backup_path = "/Users/YOUR_USER/audio/owntone/var/cache/owntone/songs3.bak"
+	cache_dir = "/Users/YOUR_USER/audio/owntone/var/cache/owntone"
+	websocket_port = 3688
+	trusted_networks = { "localhost", "lan" }
+}
+
+library {
+	name = "SyncRoom on %h"
+	port = 3689
+	# Holds the FIFO that the BlackHole bridge writes into (spotify.pipe).
+	directories = { "/Users/YOUR_USER/audio/owntone/media" }
+	pipe_autostart = true
+}
+
+# Local output: the aux/headphone jack, played through PulseAudio.
+# offset_ms is in milliseconds; negative plays this output earlier.
+# Put per-output offsets here rather than only in the web UI: offsets edited in
+# the web UI are not written to this file and are lost if OwnTone exits uncleanly.
+audio {
+	nickname = "Aux Speaker"
+	type = "pulseaudio"
+	offset_ms = -6
+}
+
+# The AirPlay 2 speaker used as the sync reference (offset 0).
+# Uncomment and adjust if you want to pin its offset explicitly.
+# airplay "Living Room Speakers" {
+# 	offset_ms = 0
+# }
+
+# Hide AirPlay and Chromecast targets that should not appear as outputs,
+# for example the Mac itself or laptops on the network.
+airplay "Mac mini" {
+	exclude = true
+}
+
+airplay "Mac mini (2)" {
+	exclude = true
+}
+
+airplay "Example Laptop" {
+	exclude = true
+}
+
+# A speaker that speaks both protocols shows up twice; keep the protocol you use.
+chromecast "Living Room Speakers" {
+	exclude = true
+}
+
+chromecast "Living Room Group" {
+	exclude = true
+}
+
+# Chromecast speakers usually need a larger negative offset than local or
+# AirPlay 2 outputs. Measure yours with calibration/measure-sync.py.
+chromecast "Bedroom Speaker" {
+	offset_ms = -155
+}

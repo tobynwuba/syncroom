@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0c10" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="SyncRoom" />
+  <title>SyncRoom</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="ambient-bg" class="ambient-bg" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <span class="brand-ring"></span>
+          <span class="brand-core"></span>
+        </span>
+        <div>
+          <div class="brand-title">SyncRoom</div>
+          <div class="brand-sub" id="connection-status">Connecting...</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="signal-path-btn" class="pill-btn signal-btn" type="button" title="Signal Path">
+          <span id="signal-dot" class="signal-dot idle"></span>
+          <span id="signal-label">Signal Path</span>
+        </button>
+        <button id="drawer-btn" class="pill-btn icon-pill" type="button" title="Sync & Diagnostics" aria-label="Sync and Diagnostics">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="4" y1="21" x2="4" y2="14"></line>
+            <line x1="4" y1="10" x2="4" y2="3"></line>
+            <line x1="12" y1="21" x2="12" y2="12"></line>
+            <line x1="12" y1="8" x2="12" y2="3"></line>
+            <line x1="20" y1="21" x2="20" y2="16"></line>
+            <line x1="20" y1="12" x2="20" y2="3"></line>
+            <line x1="2" y1="14" x2="6" y2="14"></line>
+            <line x1="10" y1="8" x2="14" y2="8"></line>
+            <line x1="18" y1="16" x2="22" y2="16"></line>
+          </svg>
+          <span class="hide-xs">Sync</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="main-grid">
+      <!-- Now Playing Hero -->
+      <section class="card hero-card" aria-label="Now Playing">
+        <div class="art-stage">
+          <div id="art-frame" class="art-frame">
+            <img id="album-art" class="album-art hidden" alt="Album artwork" />
+            <div id="art-placeholder" class="art-placeholder">
+              <div class="vinyl-rings">
+                <span></span><span></span><span></span>
+              </div>
+              <div class="placeholder-tag mono">44.1 kHz · MULTI-ROOM</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="track-meta">
+          <div class="meta-kicker">
+            <span id="source-badge" class="source-badge">SPOTIFY CONNECT</span>
+            <button id="hero-signal-chip" class="signal-chip" type="button">
+              <span id="hero-signal-dot" class="signal-dot idle"></span>
+              <span id="hero-signal-text" class="mono">44.1 kHz</span>
+            </button>
+          </div>
+          <h1 id="track-title" class="track-title">Loading...</h1>
+          <div id="track-artist" class="track-artist">&nbsp;</div>
+          <div id="track-album" class="track-album"></div>
+        </div>
+
+        <div class="progress-block">
+          <input id="progress-slider" class="range progress-range" type="range" min="0" max="1000" value="0" aria-label="Track progress" />
+          <div class="time-row mono">
+            <span id="time-elapsed">0:00</span>
+            <span id="time-duration">--:--</span>
+          </div>
+        </div>
+
+        <div class="transport-row">
+          <button id="btn-prev" class="transport-btn" type="button" aria-label="Previous track">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/>
+            </svg>
+          </button>
+          <button id="btn-play" class="transport-btn primary" type="button" aria-label="Play or Pause">
+            <svg id="icon-play" width="26" height="26" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M8 5v14l11-7z"/>
+            </svg>
+            <svg id="icon-pause" class="hidden" width="26" height="26" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M6 5h4v14H6zm8 0h4v14h-4z"/>
+            </svg>
+          </button>
+          <button id="btn-next" class="transport-btn" type="button" aria-label="Next track">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M16 6h2v12h-2zM6 18l8.5-6L6 6z"/>
+            </svg>
+          </button>
+        </div>
+      </section>
+
+      <!-- Zones & Presets Column -->
+      <section class="zones-col" aria-label="Zones and Presets">
+        <div class="card presets-card">
+          <div class="section-head">
+            <h2>Room Presets</h2>
+            <span id="active-count" class="muted mono">0 active</span>
+          </div>
+          <div id="presets-grid" class="presets-grid"></div>
+        </div>
+
+        <div class="card master-card">
+          <div class="section-head">
+            <h2>Master Volume</h2>
+            <span id="master-vol-val" class="mono vol-readout">0%</span>
+          </div>
+          <div class="slider-row">
+            <svg class="vol-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+            </svg>
+            <input id="master-vol-slider" class="range vol-range" type="range" min="0" max="100" value="50" aria-label="Master volume" />
+          </div>
+        </div>
+
+        <div class="card speakers-card">
+          <div class="section-head">
+            <h2>Speakers</h2>
+            <button id="open-sync-inline" class="text-btn" type="button">Tune Offsets</button>
+          </div>
+          <div id="speakers-list" class="speakers-list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Signal Path Popover / Modal -->
+  <div id="signal-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="signal-modal-title">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <div class="signal-title-wrap">
+          <span id="modal-signal-dot" class="signal-dot idle lg"></span>
+          <div>
+            <h3 id="signal-modal-title">Signal Path</h3>
+            <div id="modal-signal-subtitle" class="muted mono">Checking...</div>
+          </div>
+        </div>
+        <button id="close-signal-modal" class="close-btn" type="button" aria-label="Close">&times;</button>
+      </div>
+      <div id="signal-chain" class="signal-chain"></div>
+    </div>
+  </div>
+
+  <!-- Sync & Diagnostics Drawer -->
+  <div id="diag-drawer" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="diag-title">
+    <div class="drawer-panel">
+      <div class="modal-head">
+        <div>
+          <h3 id="diag-title">Sync &amp; Diagnostics</h3>
+          <div class="muted">Live offsets &amp; Mac mini daemon health</div>
+        </div>
+        <button id="close-diag-drawer" class="close-btn" type="button" aria-label="Close">&times;</button>
+      </div>
+
+      <div class="drawer-section">
+        <div class="section-head">
+          <h4>Speaker Sync Offsets</h4>
+          <span class="muted mono">ms</span>
+        </div>
+        <p class="hint">Live adjustments apply immediately in OwnTone. Boot defaults live in <code>owntone.conf</code>.</p>
+        <div id="offsets-list" class="offsets-list"></div>
+      </div>
+
+      <div class="drawer-section">
+        <div class="section-head">
+          <h4>System Health</h4>
+          <button id="refresh-health-btn" class="text-btn" type="button">Refresh</button>
+        </div>
+        <div id="health-grid" class="health-grid">
+          <div class="muted">Loading health...</div>
+        </div>
+      </div>
+
+      <div class="drawer-section">
+        <div class="section-head">
+          <h4>Recovery</h4>
+        </div>
+        <button id="restart-owntone-btn" class="danger-btn" type="button">
+          Restart OwnTone Daemon
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
+
