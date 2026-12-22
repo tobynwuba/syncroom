@@ -35,7 +35,7 @@ I built this for my own flat: KEF LSX II speakers over AirPlay 2, a Google Home 
 - **blackhole-to-pipe.py** converts the capture to OwnTone's pipe format and gates the pipe: OwnTone's pipe_autostart starts playback on any data, even silence, so the bridge keeps the pipe closed until sound arrives, keeps it open across gaps between tracks, and closes it after 20 s of silence.
 - **OwnTone** reads the pipe and sends the same audio to every selected output, using per-output offset_ms to line them up.
 - **PulseAudio** drives the local aux output, because OwnTone's local output on macOS goes through PulseAudio.
-- **SyncRoom** (ui/) is a zero-dependency Node.js server and PWA: Now Playing with artwork, room presets, per-speaker toggles and volume, a live signal path with each speaker's offset, and daemon health checks.
+- **SyncRoom** (ui/) is a zero-dependency Node.js server and PWA: Now Playing with artwork, room presets, per-speaker toggles and volume, a live signal path with each speaker's offset, and daemon health checks. It also watches OwnTone's log for PulseAudio underruns, auto-pauses the OwnTone pipe session when Spotify Connect is idle, and offers a one-tap Resync to re-lock the multi-room clock.
 
 ## Why not the obvious options
 
@@ -111,6 +111,8 @@ patch -p0 < /path/to/syncroom/patches/owntone-pulse-null-stream-flush.patch
 
 **Stale PulseAudio state.** If PulseAudio restarts while OwnTone is running, OwnTone's PulseAudio output can get stuck until OwnTone is restarted (launchctl kickstart -k gui/$(id -u)/com.$USER.owntone). run-owntone.sh waits for the PulseAudio socket at startup.
 
+**Long Spotify Connect sessions drift.** BlackHole keeps streaming silence while Soloist is connected, so OwnTone can hold a single pipe session open for hours until PulseAudio underruns and speakers slip. SyncRoom watches `owntone.log` for underrun lines, surfaces a Resync banner in the PWA, and (by default after 20 s of Spotify idle) stops OwnTone so the next play starts a fresh clock. Configure with `auto_pause_idle_sec` / `AUTO_PAUSE_IDLE_SEC` (0 disables) and `owntone_log_path` / `OWNTONE_LOG_PATH`.
+
 **Soloist builds expire after 90 days.** The binary exits with code 10 once it expires; the API key does not expire. macos/update-soloist.sh runs weekly from soloist-updater.plist.example, does nothing until the installed build is 75 days old, then downloads the current release, checks that it is signed by Spotify's Developer ID team, swaps it in atomically and restarts Soloist.
 
 **AirPlay receivers can hang.** After many connect and disconnect cycles, an AirPlay receiver can accept TCP connections but stop answering RTSP GET /info. The UI health check probes this; power-cycling the speaker clears it.
@@ -152,7 +154,8 @@ My results: the aux speaker was 6 ms behind the AirPlay 2 speakers, so offset_ms
 ## Repository layout
 
 ~~~
-ui/             SyncRoom server (server.mjs), PWA assets, config.example.json
+ui/             SyncRoom server (server.mjs), sync-health helpers, PWA assets,
+                config.example.json, test-sync-health.mjs
 macos/          blackhole-capture, coreaudio-id, blackhole-rate, blackhole-to-pipe.py,
                 update-soloist.sh, Makefile and build.sh
 calibration/    generate-click-sync.py, measure-sync.py

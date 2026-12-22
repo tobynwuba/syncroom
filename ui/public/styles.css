@@ -73,6 +73,67 @@ html, body {
   padding: calc(14px + env(safe-area-inset-top)) 18px calc(28px + env(safe-area-inset-bottom));
 }
 
+.slip-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 12px 0 4px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.18), rgba(245, 158, 11, 0.06));
+  color: #fde68a;
+  animation: slip-in 280ms ease-out;
+}
+
+@keyframes slip-in {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.slip-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.slip-banner-copy strong {
+  font-size: 0.92rem;
+  font-weight: 650;
+  color: #fbbf24;
+}
+
+.slip-banner-copy span {
+  font-size: 0.78rem;
+  color: rgba(253, 230, 138, 0.85);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.slip-resync-btn {
+  flex-shrink: 0;
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.22);
+  color: #fff7ed;
+  font-size: 0.82rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.slip-resync-btn:hover {
+  background: rgba(245, 158, 11, 0.34);
+}
+
+.slip-resync-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 /* Top bar */
 .topbar {
   display: flex;
@@ -872,6 +933,42 @@ html, body {
 .health-pill.ok { background: var(--accent-soft); color: var(--accent); }
 .health-pill.warn { background: var(--amber-soft); color: var(--amber); }
 .health-pill.bad { background: var(--danger-soft); color: var(--danger); }
+
+.recovery-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.secondary-btn {
+  width: 100%;
+  padding: 13px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  background: var(--amber-soft);
+  color: #fde68a;
+  font-size: 0.92rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.secondary-btn:hover {
+  background: rgba(245, 158, 11, 0.28);
+}
+
+.secondary-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.pill-btn.resync-btn {
+  border-color: rgba(245, 158, 11, 0.35);
+  color: #fbbf24;
+}
+
+.pill-btn.resync-btn:hover {
+  background: rgba(245, 158, 11, 0.12);
+}
 
 .danger-btn {
   width: 100%;

@@ -51,6 +51,7 @@ async function api(path, options = {}) {
 function renderState(st) {
   currentState = st;
   renderTopbar(st);
+  renderSlipBanner(st);
   renderHero(st);
   renderPresets(st);
   renderMasterVolume(st);
@@ -58,6 +59,38 @@ function renderState(st) {
   renderSignalPath(st);
   if (!$("diag-drawer").classList.contains("hidden")) {
     renderOffsets(st);
+  }
+}
+
+function renderSlipBanner(st) {
+  const banner = $("slip-banner");
+  const health = st.sync_health || {};
+  if (health.slip_detected) {
+    banner.classList.remove("hidden");
+    const reason = health.last_underrun_reason || "PulseAudio underrun";
+    const short =
+      /underrun/i.test(reason) ? "PulseAudio underrun" : reason.slice(0, 72);
+    $("slip-banner-detail").textContent = short;
+  } else {
+    banner.classList.add("hidden");
+  }
+}
+
+async function runResync(btn) {
+  if (!btn) return;
+  const prev = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Resyncing...";
+  try {
+    const res = await api("/api/resync", { method: "POST" });
+    if (res.state) renderState(res.state);
+    showToast(res.ok ? "Speakers re-locked" : "Resync incomplete");
+    if (!$("diag-drawer").classList.contains("hidden")) loadHealth();
+  } catch (err) {
+    showToast("Resync failed: " + err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prev;
   }
 }
 
@@ -365,6 +398,14 @@ async function loadHealth() {
         label: probe.ok ? "OK · " + probe.latency_ms + " ms" : String(probe.status || "error").toUpperCase(),
       });
     }
+    const sync = h.sync_health || {};
+    rows.push({
+      name: "Sync clock",
+      cls: sync.slip_detected ? "warn" : "ok",
+      label: sync.slip_detected
+        ? "SLIP · resync"
+        : "OK" + (sync.auto_pause_idle_sec > 0 ? " · idle " + sync.auto_pause_idle_sec + "s" : ""),
+    });
     grid.innerHTML = rows
       .map(
         (r) =>
@@ -465,6 +506,10 @@ $("diag-drawer").addEventListener("click", (e) => {
   if (e.target === $("diag-drawer")) closeDrawer();
 });
 $("refresh-health-btn").addEventListener("click", loadHealth);
+
+$("resync-btn").addEventListener("click", () => runResync($("resync-btn")));
+$("slip-resync-btn").addEventListener("click", () => runResync($("slip-resync-btn")));
+$("drawer-resync-btn").addEventListener("click", () => runResync($("drawer-resync-btn")));
 
 $("restart-owntone-btn").addEventListener("click", async () => {
   if (!confirm("Restart OwnTone daemon on the Mac mini?")) return;
