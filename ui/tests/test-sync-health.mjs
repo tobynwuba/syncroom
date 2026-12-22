@@ -4,7 +4,7 @@
  * - LogTailer EOF-start + rotation/truncation
  * - auto-pause idle timer transitions
  *
- * Run: node ui/test-sync-health.mjs
+ * Run: node ui/tests/test-sync-health.mjs
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -14,7 +14,7 @@ import {
   LogTailer,
   createIdleController,
   buildSyncHealthSnapshot,
-} from "./sync-health.mjs";
+} from "../lib/sync-health.mjs";
 
 let passed = 0;
 let failed = 0;

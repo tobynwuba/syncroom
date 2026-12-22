@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Smoke / unit checks for the AirPlay probe nc fallback.
- * Run: node ui/test-airplay-probe.mjs
+ * Run: node ui/tests/test-airplay-probe.mjs
  *
  * On hosts without /usr/bin/nc, installs a tiny mock nc via SYNCROOM_NC_BIN.
  */
@@ -71,7 +71,7 @@ const {
   probeAirPlayReceiver,
   AIRPLAY_RTSP_INFO_REQUEST,
   NC_BIN,
-} = await import("./server.mjs");
+} = await import("../lib/airplay-probe.mjs");
 
 let failed = 0;
 
@@ -211,7 +211,7 @@ async function main() {
     [
       "-e",
       "import('file://" +
-        path.resolve("ui/server.mjs") +
+        path.resolve("ui/lib/airplay-probe.mjs") +
         "').then((m) => { if (m.NC_BIN !== '/usr/bin/nc') process.exit(2); })",
     ],
     {

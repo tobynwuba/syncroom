@@ -92,8 +92,8 @@ If you prefer to wire each piece yourself, or to customise paths before the firs
 5. **Install Soloist** into `~/audio/soloist/bin` from Spotify's official download, following Spotify's instructions for the API key.
 6. **Copy the templates**, replacing `YOUR_USER` with your macOS user name:
    - `templates/owntone.conf.example` to `~/audio/owntone/etc/owntone.conf`, with your speaker names and offsets.
-   - `templates/start-soloist.sh.example` to `~/audio/soloist/bin/start-soloist.sh`.
-   - `templates/scripts/*.example` to `~/audio/owntone/bin/` (drop the `.example` suffix).
+   - `templates/scripts/start-soloist.sh.example` to `~/audio/soloist/bin/start-soloist.sh`.
+   - `templates/scripts/*.example` (the OwnTone helpers) to `~/audio/owntone/bin/` (drop the `.example` suffix).
    - `templates/launchd/*.plist.example` to `~/Library/LaunchAgents/` as `com.$USER.<name>.plist`.
    - `macos/update-soloist.sh` to `~/audio/soloist/bin/`.
 7. **Copy `ui/`** to `~/audio/ui`, then copy `ui/config.example.json` to `~/audio/syncroom-config.json` (or `ui/config.json`) and set your OwnTone output names, presets and launchd label. Point the UI LaunchAgent at it with `CONFIG_PATH`.
@@ -178,14 +178,24 @@ My results: the aux speaker was 6 ms behind the AirPlay 2 speakers, so offset_ms
 ~~~
 install.sh      One-command macOS installer (narrated steps, LaunchAgents, discovery)
 uninstall.sh    Matching uninstaller (bootout LaunchAgents; optional prefix delete)
-ui/             SyncRoom server (server.mjs), sync-health helpers, PWA assets,
-                config.example.json, test-sync-health.mjs
+ui/             SyncRoom server entrypoint (server.mjs), lib/ modules, PWA assets,
+                config.example.json, and tests/
 macos/          blackhole-capture, coreaudio-id, blackhole-rate, blackhole-to-pipe.py,
-                update-soloist.sh, Makefile and build.sh
+                update-soloist.sh, Makefile (`make` / `make install`)
 calibration/    generate-click-sync.py, measure-sync.py
 patches/        OwnTone 29.4 pulse.c NULL-stream flush fix
-templates/      owntone.conf, Soloist start script, helper scripts and LaunchAgent plists
+templates/      owntone.conf, scripts/ (Soloist + helpers), LaunchAgent plists
 ~~~
+
+## Tests
+
+From the repo root (no npm dependencies):
+
+~~~
+npm test
+~~~
+
+That runs `ui/tests/test-airplay-probe.mjs`, `ui/tests/test-artwork.mjs`, and `ui/tests/test-sync-health.mjs`.
 
 ## Credits
 

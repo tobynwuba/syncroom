@@ -406,7 +406,7 @@ step 4 "Building macOS helpers and installing wrapper scripts"
 # Soloist updater lives next to the Soloist binary (LaunchAgent path).
 install -m 755 "${REPO_ROOT}/macos/update-soloist.sh" "${SOLOIST_PREFIX}/bin/update-soloist.sh"
 
-# Render shell wrappers from templates/scripts and start-soloist.
+# Render shell wrappers from templates/scripts (including start-soloist).
 for example in \
   "${REPO_ROOT}/templates/scripts/start-pulseaudio.sh.example" \
   "${REPO_ROOT}/templates/scripts/run-owntone.sh.example" \
@@ -419,7 +419,7 @@ do
   info "  installed ${dest}"
 done
 
-render_template "${REPO_ROOT}/templates/start-soloist.sh.example" "${SOLOIST_PREFIX}/bin/start-soloist.sh"
+render_template "${REPO_ROOT}/templates/scripts/start-soloist.sh.example" "${SOLOIST_PREFIX}/bin/start-soloist.sh"
 chmod 755 "${SOLOIST_PREFIX}/bin/start-soloist.sh"
 info "  installed ${SOLOIST_PREFIX}/bin/start-soloist.sh"
 
