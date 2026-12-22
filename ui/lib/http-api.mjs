@@ -1,10 +1,15 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { fetchAllowedArtwork } from "./artwork-proxy.mjs";
 import { probeAirPlayReceiver } from "./airplay-probe.mjs";
 import { resolvePresets } from "./unified-state.mjs";
+
+const ASSET_VERSION_FILES = ["styles.css", "album-art.js", "app.js"];
+const ASSET_URL_RE = /(\/(?:styles\.css|album-art\.js|app\.js))(?=["'\s>])/g;
+const APP_IMPORT_ALBUM_ART_RE = /(from\s*["'])(\.\/album-art\.js)(["'])/g;
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -44,15 +49,57 @@ const MIME_TYPES = {
   ".ico": "image/x-icon",
 };
 
-function serveStatic(res, pathname, publicDir) {
+/**
+ * Short content hash of the main UI assets so a git pull / file edit
+ * changes the token without requiring a server restart.
+ */
+export function computeAssetVersion(publicDir) {
+  const hash = crypto.createHash("sha256");
+  for (const name of ASSET_VERSION_FILES) {
+    try {
+      hash.update(fs.readFileSync(path.join(publicDir, name)));
+    } catch {
+      hash.update(name);
+    }
+    hash.update("\0");
+  }
+  return hash.digest("hex").slice(0, 8);
+}
+
+/** Rewrite absolute asset URLs in HTML to include ?v=<token>. */
+export function applyAssetCacheBust(html, version) {
+  const token = String(version || "").trim();
+  if (!token) return html;
+  return String(html).replace(ASSET_URL_RE, `$1?v=${token}`);
+}
+
+/** Rewrite the album-art ES module import inside app.js to the same ?v= token. */
+export function applyAppJsCacheBust(jsSource, version) {
+  const token = String(version || "").trim();
+  if (!token) return jsSource;
+  return String(jsSource).replace(APP_IMPORT_ALBUM_ART_RE, `$1$2?v=${token}$3`);
+}
+
+function resolvePublicPath(pathname, publicDir) {
   let rel = pathname === "/" ? "/index.html" : pathname;
   rel = path.normalize(rel).replace(/^(\.\.[/\\])+/, "");
   const fullPath = path.join(publicDir, rel);
-  if (!fullPath.startsWith(publicDir)) {
+  if (!fullPath.startsWith(publicDir)) return null;
+  return { rel, fullPath };
+}
+
+function serveStatic(res, pathname, publicDir) {
+  // pathname comes from URL.pathname, so ?v= query strings are already stripped.
+  const resolved = resolvePublicPath(pathname, publicDir);
+  if (!resolved) {
     res.writeHead(403);
     res.end("Forbidden");
     return;
   }
+  const { rel, fullPath } = resolved;
+  const isIndex = rel === "/index.html" || rel.endsWith(`${path.sep}index.html`);
+  const isAppJs = rel === "/app.js" || rel.endsWith(`${path.sep}app.js`);
+
   fs.readFile(fullPath, (err, content) => {
     if (err) {
       res.writeHead(404);
@@ -60,12 +107,26 @@ function serveStatic(res, pathname, publicDir) {
       return;
     }
     const ext = path.extname(fullPath);
+    let body = content;
+    let cacheControl = "no-cache";
+
+    if (isIndex || isAppJs) {
+      const version = computeAssetVersion(publicDir);
+      const text = content.toString("utf8");
+      body = Buffer.from(
+        isIndex ? applyAssetCacheBust(text, version) : applyAppJsCacheBust(text, version),
+        "utf8"
+      );
+      if (isIndex) cacheControl = "no-store";
+    }
+
     res.writeHead(200, {
       "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
-      // Always revalidate so mobile Safari / PWA pick up app.js after git pull.
-      "Cache-Control": "no-cache",
+      // index.html: never cache so clients always get fresh ?v= asset URLs.
+      // other static files: revalidate so a pull is picked up after HTML refresh.
+      "Cache-Control": cacheControl,
     });
-    res.end(content);
+    res.end(body);
   });
 }
 
