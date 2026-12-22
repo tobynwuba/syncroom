@@ -573,18 +573,22 @@ body.rooms-sheet-open {
    Mobile (<880px): slide-up bottom sheet opened from transport speaker button. */
 .rooms-sheet {
   min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
 }
 
 .rooms-sheet-backdrop {
-  display: none;
+  display: none !important;
 }
 
 .rooms-sheet-chrome {
-  display: none;
+  display: none !important;
 }
 
 .rooms-sheet-panel {
   min-width: 0;
+  margin: 0;
 }
 
 .zones-col {
@@ -666,8 +670,18 @@ body.rooms-sheet-open {
   }
 
   .rooms-sheet {
+    /* Prefer dynamic viewport height so iOS Safari chrome doesn't push the
+       sheet (and its × close control) above the visible screen. */
     position: fixed;
-    inset: 0;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: auto;
+    width: 100%;
+    height: 100vh;
+    height: 100dvh;
+    max-height: 100vh;
+    max-height: 100dvh;
     z-index: 45;
     pointer-events: none;
     visibility: hidden;
@@ -679,7 +693,7 @@ body.rooms-sheet-open {
   }
 
   .rooms-sheet-backdrop {
-    display: block;
+    display: block !important;
     position: absolute;
     inset: 0;
     background: rgba(5, 6, 9, 0.62);
@@ -698,7 +712,10 @@ body.rooms-sheet-open {
     left: 0;
     right: 0;
     bottom: 0;
-    max-height: min(88vh, 760px);
+    /* 88vh used the large viewport on iOS Safari and overflowed above the
+       visible top when the address bar/toolbar were showing. */
+    max-height: min(78vh, calc(100vh - 64px - env(safe-area-inset-top, 0px)), 680px);
+    max-height: min(78dvh, calc(100dvh - 64px - env(safe-area-inset-top, 0px)), 680px);
     display: flex;
     flex-direction: column;
     background: var(--surface-solid);
@@ -721,8 +738,13 @@ body.rooms-sheet-open {
   }
 
   .rooms-sheet-chrome {
-    display: block;
+    display: block !important;
     flex-shrink: 0;
+    height: auto !important;
+    max-height: none !important;
+    visibility: visible !important;
+    pointer-events: auto !important;
+    overflow: visible !important;
     padding-top: 8px;
     padding-bottom: 4px;
     touch-action: none;
@@ -760,6 +782,8 @@ body.rooms-sheet-open {
   }
 
   .rooms-sheet .zones-col {
+    flex: 1 1 auto;
+    min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
@@ -773,26 +797,60 @@ body.rooms-sheet-open {
 }
 
 @media (min-width: 880px) {
+  /* Sheet chrome is mobile-only; force-hide so a stale open class or cascade
+     cannot leave an unclickable × above the desktop Rooms column. */
   .rooms-sheet-backdrop,
   .rooms-sheet-chrome {
     display: none !important;
+    visibility: hidden !important;
+    pointer-events: none !important;
+    height: 0 !important;
+    max-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: hidden !important;
+    border: none !important;
   }
 
   .rooms-sheet {
     position: static;
+    top: auto;
+    left: auto;
+    right: auto;
+    bottom: auto;
+    width: auto;
+    height: auto;
+    max-height: none;
+    inset: auto;
+    z-index: auto;
     visibility: visible;
     pointer-events: auto;
+    margin: 0;
+    padding: 0;
+    border: none;
   }
 
   .rooms-sheet-panel {
     position: static;
+    left: auto;
+    right: auto;
+    bottom: auto;
     max-height: none;
+    height: auto;
+    display: block;
     transform: none;
     background: transparent;
     border: none;
     border-radius: 0;
     box-shadow: none;
+    margin: 0;
     padding: 0;
+    overflow: visible;
+  }
+
+  .rooms-sheet .zones-col {
+    flex: none;
+    min-height: 0;
     overflow: visible;
   }
 }
