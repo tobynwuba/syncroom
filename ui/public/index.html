@@ -23,33 +23,29 @@
           <span class="brand-ring"></span>
           <span class="brand-core"></span>
         </span>
-        <div>
-          <div class="brand-title">SyncRoom</div>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <div class="brand-title">SyncRoom</div>
+            <span id="ws-status-dot" class="ws-status-dot connecting" title="Connection status" aria-hidden="true"></span>
+          </div>
           <div class="brand-sub" id="connection-status">Connecting...</div>
         </div>
       </div>
 
       <div class="topbar-actions">
-        <button id="resync-btn" class="pill-btn resync-btn" type="button" title="Re-lock speaker sync clock">
+        <button id="resync-btn" class="pill-btn resync-btn desktop-only" type="button" title="Re-lock speaker sync clock">
           Resync
         </button>
-        <button id="signal-path-btn" class="pill-btn signal-btn" type="button" title="Signal Path">
+        <button id="signal-path-btn" class="pill-btn signal-btn desktop-only" type="button" title="Signal Path">
           <span id="signal-dot" class="signal-dot idle"></span>
           <span id="signal-label">Signal Path</span>
         </button>
-        <button id="drawer-btn" class="pill-btn icon-pill" type="button" title="Sync & Diagnostics" aria-label="Sync and Diagnostics">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="4" y1="21" x2="4" y2="14"></line>
-            <line x1="4" y1="10" x2="4" y2="3"></line>
-            <line x1="12" y1="21" x2="12" y2="12"></line>
-            <line x1="12" y1="8" x2="12" y2="3"></line>
-            <line x1="20" y1="21" x2="20" y2="16"></line>
-            <line x1="20" y1="12" x2="20" y2="3"></line>
-            <line x1="2" y1="14" x2="6" y2="14"></line>
-            <line x1="10" y1="8" x2="14" y2="8"></line>
-            <line x1="18" y1="16" x2="22" y2="16"></line>
+        <button id="drawer-btn" class="pill-btn icon-pill" type="button" title="Settings &amp; System" aria-label="Settings and System">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
           </svg>
-          <span class="hide-xs">Sync</span>
+          <span class="hide-xs desktop-only">System</span>
         </button>
       </div>
     </header>
@@ -80,7 +76,7 @@
         <div class="track-meta">
           <div class="meta-kicker">
             <span id="source-badge" class="source-badge">SPOTIFY CONNECT</span>
-            <button id="hero-signal-chip" class="signal-chip" type="button">
+            <button id="hero-signal-chip" class="signal-chip" type="button" title="Signal Path" aria-label="Open Signal Path">
               <span id="hero-signal-dot" class="signal-dot idle"></span>
               <span id="hero-signal-text" class="mono">44.1 kHz</span>
             </button>
@@ -120,41 +116,74 @@
         </div>
       </section>
 
-      <!-- Zones & Presets Column -->
-      <section class="zones-col" aria-label="Zones and Presets">
-        <div class="card presets-card">
-          <div class="section-head">
-            <h2>Room Presets</h2>
-            <span id="active-count" class="muted mono">0 active</span>
+      <!-- Rooms & Speakers: inline on desktop, bottom sheet on mobile -->
+      <div id="rooms-sheet" class="rooms-sheet" aria-hidden="true">
+        <div id="rooms-sheet-backdrop" class="rooms-sheet-backdrop" tabindex="-1"></div>
+        <div class="rooms-sheet-panel" aria-labelledby="rooms-sheet-title">
+          <div class="rooms-sheet-chrome">
+            <div class="rooms-sheet-handle" id="rooms-sheet-handle" aria-hidden="true">
+              <span class="rooms-sheet-handle-bar"></span>
+            </div>
+            <div class="rooms-sheet-head">
+              <h2 id="rooms-sheet-title">Rooms &amp; Speakers</h2>
+              <button id="close-rooms-sheet" class="close-btn" type="button" aria-label="Close">&times;</button>
+            </div>
           </div>
-          <div id="presets-grid" class="presets-grid"></div>
-        </div>
 
-        <div class="card master-card">
-          <div class="section-head">
-            <h2>Master Volume</h2>
-            <span id="master-vol-val" class="mono vol-readout">0%</span>
-          </div>
-          <div class="slider-row">
-            <svg class="vol-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
-              <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
-              <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
-            </svg>
-            <input id="master-vol-slider" class="range vol-range" type="range" min="0" max="100" value="50" aria-label="Master volume" />
-          </div>
-        </div>
+          <section class="zones-col" aria-label="Zones and Presets">
+            <div class="card presets-card">
+              <div class="section-head">
+                <h2>Room Presets</h2>
+                <span id="active-count" class="muted mono">0 active</span>
+              </div>
+              <div id="presets-grid" class="presets-grid"></div>
+            </div>
 
-        <div class="card speakers-card">
-          <div class="section-head">
-            <h2>Speakers</h2>
-            <button id="open-sync-inline" class="text-btn" type="button">Tune Offsets</button>
-          </div>
-          <div id="speakers-list" class="speakers-list"></div>
+            <div class="card master-card">
+              <div class="section-head">
+                <h2>Master Volume</h2>
+                <span id="master-vol-val" class="mono vol-readout">0%</span>
+              </div>
+              <div class="slider-row">
+                <svg class="vol-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+                  <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+                </svg>
+                <input id="master-vol-slider" class="range vol-range" type="range" min="0" max="100" value="50" aria-label="Master volume" />
+              </div>
+            </div>
+
+            <div class="card speakers-card">
+              <div class="section-head">
+                <h2>Speakers</h2>
+                <button id="open-sync-inline" class="text-btn" type="button">Tune Offsets</button>
+              </div>
+              <div id="speakers-list" class="speakers-list"></div>
+            </div>
+          </section>
         </div>
-      </section>
+      </div>
     </main>
   </div>
+
+  <!-- Mobile sticky summary bar -->
+  <button id="rooms-bar" class="rooms-bar mobile-only" type="button" aria-expanded="false" aria-controls="rooms-sheet">
+    <span class="rooms-bar-icon" aria-hidden="true">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="4" y="3" width="16" height="7" rx="1.5"></rect>
+        <rect x="4" y="14" width="16" height="7" rx="1.5"></rect>
+        <circle cx="8" cy="6.5" r="1" fill="currentColor" stroke="none"></circle>
+        <circle cx="8" cy="17.5" r="1" fill="currentColor" stroke="none"></circle>
+      </svg>
+    </span>
+    <span id="rooms-bar-summary" class="rooms-bar-summary">Custom · 0 speakers · 0%</span>
+    <span class="rooms-bar-chevron" aria-hidden="true">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="6 14 12 8 18 14"></polyline>
+      </svg>
+    </span>
+  </button>
 
   <!-- Signal Path Popover / Modal -->
   <div id="signal-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="signal-modal-title">
@@ -173,13 +202,13 @@
     </div>
   </div>
 
-  <!-- Sync & Diagnostics Drawer -->
+  <!-- Settings & System Drawer -->
   <div id="diag-drawer" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="diag-title">
     <div class="drawer-panel">
       <div class="modal-head">
         <div>
-          <h3 id="diag-title">Sync &amp; Diagnostics</h3>
-          <div class="muted">Live offsets &amp; Mac mini daemon health</div>
+          <h3 id="diag-title">Settings &amp; System</h3>
+          <div class="muted">Sync offsets, health &amp; recovery</div>
         </div>
         <button id="close-diag-drawer" class="close-btn" type="button" aria-label="Close">&times;</button>
       </div>
@@ -209,7 +238,7 @@
         </div>
         <div class="recovery-actions">
           <button id="drawer-resync-btn" class="secondary-btn" type="button">
-            Resync Speakers
+            Resync Audio
           </button>
           <button id="restart-owntone-btn" class="danger-btn" type="button">
             Restart OwnTone Daemon
@@ -224,4 +253,3 @@
   <script type="module" src="/app.js"></script>
 </body>
 </html>
-
