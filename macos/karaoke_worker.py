@@ -11,13 +11,12 @@ the always-on system-Python bridge.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import signal
 import sys
 import time
 import traceback
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from karaoke_dsp import (
     BYTES_PER_FRAME,
@@ -30,9 +29,15 @@ from karaoke_dsp import (
     hop_samples_for_mode,
     int16_bytes_to_float_interleaved,
     interleave_stereo,
+    istft_torch_compatible,
     mode_configs,
     overlap_add_crossfade,
+    pack_mdx_input,
+    parse_model_data_meta,
+    shape_dim_as_int,
     smooth_vocal_level,
+    stft_torch_compatible,
+    unpack_mdx_output,
 )
 
 
@@ -67,64 +72,30 @@ def resolve_model_path(models_dir: str, relpath: str) -> str:
     return os.path.join(os.path.expanduser(models_dir), relpath)
 
 
-def load_model_data_polarity(model_path: str, default: str) -> str:
-    """Prefer model_data.json stem hint when present (UVR packages)."""
-    base = os.path.dirname(model_path)
-    for name in ("model_data.json", "data.json"):
-        candidate = os.path.join(base, name)
-        if not os.path.isfile(candidate):
-            # Also check beside the onnx file with a sibling name.
-            sibling = model_path.rsplit(".", 1)[0] + "." + name
-            if os.path.isfile(sibling):
-                candidate = sibling
-            else:
-                continue
-        try:
-            with open(candidate, "r", encoding="utf-8") as f:
-                meta = json.load(f)
-        except (OSError, json.JSONDecodeError):
-            continue
-        for key in ("stem", "target", "primary_stem", "output_stem"):
-            val = meta.get(key)
-            if isinstance(val, str):
-                low = val.strip().lower()
-                if "instrument" in low or low in ("inst", "no_vocals", "karaoke"):
-                    return "instrumental"
-                if "vocal" in low:
-                    return "vocals"
-        # UVR sometimes lists stems as an array; first stem is the model target.
-        stems = meta.get("stems") or meta.get("training_instruments")
-        if isinstance(stems, list) and stems:
-            first = str(stems[0]).strip().lower()
-            if "instrument" in first or first in ("inst", "no_vocals", "karaoke"):
-                return "instrumental"
-            if "vocal" in first:
-                return "vocals"
-    return default
-
-
 class Separator:
     def __init__(self, mode_id: str, models_dir: str, control_path: str, status_path: str):
         self.mode_id = mode_id
         self.models_dir = models_dir
         self.control_path = control_path
         self.status_path = status_path
-        self.cfg = mode_configs()[mode_id]
+        self.cfg = dict(mode_configs()[mode_id])
         self.chunk_samples = chunk_samples_for_mode(mode_id)
         self.hop_samples = hop_samples_for_mode(mode_id)
         self.fade_samples = self.chunk_samples - self.hop_samples
         self.n_fft = int(self.cfg["n_fft"])
         self.hop = int(self.cfg["hop"])
         self.stem_polarity = self.cfg["stem_polarity"]
+        self.compensate = float(self.cfg.get("compensate") or 1.0)
+        self.dim_f = int(self.cfg.get("dim_f") or 2048)
+        self.dim_t = int(self.cfg.get("dim_t") or 256)
         self.session = None
         self.provider = None
         self.np = None
-        self.scipy_signal = None
         self.vocal_level = 100.0
         self._target_vocal_level = 100.0
-        self._ola_tail: Optional[List[float]] = None  # interleaved float tail
+        self._ola_tail: Optional[List[float]] = None
         self._input_pcm = bytearray()
-        self._carry_frames: List[float] = []  # leftover mono-frame interleaved
+        self._carry_frames: List[float] = []
 
     def _set_status(self, status: str, error: str | None = None, **extra: Any) -> None:
         payload = {
@@ -136,6 +107,9 @@ class Separator:
             "latency_label": self.cfg.get("latency_label"),
             "provider": self.provider,
             "stem_polarity": self.stem_polarity,
+            "compensate": self.compensate,
+            "dim_f": self.dim_f if self.mode_id == "mdx_kara" else None,
+            "dim_t": self.dim_t if self.mode_id == "mdx_kara" else None,
             "worker_pid": os.getpid(),
             "error": error,
         }
@@ -145,20 +119,26 @@ class Separator:
     def load(self) -> None:
         self._set_status("loading", error=None)
         import numpy as np
-        from scipy import signal as scipy_signal
         import onnxruntime as ort
 
         self.np = np
-        self.scipy_signal = scipy_signal
 
         model_path = resolve_model_path(self.models_dir, self.cfg["model_relpath"])
         if not os.path.isfile(model_path):
             raise FileNotFoundError(f"model not found: {model_path}")
 
-        self.stem_polarity = load_model_data_polarity(model_path, self.cfg["stem_polarity"])
-        # UVR_MDXNET_KARA is known to target instrumental even without metadata.
-        if self.mode_id == "mdx_kara":
-            self.stem_polarity = "instrumental"
+        meta = parse_model_data_meta(
+            model_path,
+            models_dir=self.models_dir,
+            default_polarity=self.cfg["stem_polarity"],
+            default_compensate=float(self.cfg.get("compensate") or 1.0),
+        )
+        self.stem_polarity = meta["stem_polarity"]
+        self.compensate = float(meta["compensate"] or 1.0)
+        if meta.get("dim_f"):
+            self.dim_f = int(meta["dim_f"])
+        if meta.get("n_fft"):
+            self.n_fft = int(meta["n_fft"])
 
         providers = list(self.cfg.get("providers") or ["CPUExecutionProvider"])
         available = set(ort.get_available_providers())
@@ -184,12 +164,23 @@ class Separator:
         if self.session is None:
             raise RuntimeError(f"failed to load ONNX session: {last_err}")
 
+        # Prefer concrete ONNX input dims over config / model_data guesses.
+        if self.mode_id == "mdx_kara":
+            try:
+                shape = self.session.get_inputs()[0].shape
+                self.dim_f = shape_dim_as_int(shape[2], self.dim_f)
+                self.dim_t = shape_dim_as_int(shape[3], self.dim_t)
+            except Exception as e:  # noqa: BLE001
+                log(f"could not read ONNX input shape; using config dims: {e}")
+
         ctrl = read_control(self.control_path)
         self._target_vocal_level = clamp_vocal_level(ctrl.get("vocal_level", 100))
         self.vocal_level = self._target_vocal_level
         log(
             f"loaded mode={self.mode_id} provider={self.provider} "
-            f"stem={self.stem_polarity} chunk={self.chunk_samples} hop={self.hop_samples}"
+            f"stem={self.stem_polarity} compensate={self.compensate} "
+            f"dim_f={self.dim_f} dim_t={self.dim_t} "
+            f"chunk={self.chunk_samples} hop={self.hop_samples}"
         )
         self._set_status("active")
 
@@ -200,7 +191,6 @@ class Separator:
             return False
         mode = ctrl.get("mode")
         if mode and mode != self.mode_id:
-            # Mode switches require a new process (different model / chunk).
             log(f"mode change requested ({self.mode_id} -> {mode}); exiting for respawn")
             return False
         if "vocal_level" in ctrl:
@@ -208,51 +198,40 @@ class Separator:
         return True
 
     def _stft_stereo(self, left, right, boundary: str):
-        np = self.np
-        signal = self.scipy_signal
-        window = np.hanning(self.n_fft).astype(np.float32)
-        # scipy.signal.stft: boundary 'even' ≈ reflect/even; 'zeros' pads with 0.
-        kwargs = dict(
-            fs=RATE,
-            window=window,
-            nperseg=self.n_fft,
-            noverlap=self.n_fft - self.hop,
-            nfft=self.n_fft,
-            boundary=boundary if boundary in ("even", "zeros", "odd", "constant") else None,
-            padded=True,
-            return_onesided=True,
+        stft_l, window, scale = stft_torch_compatible(
+            left, self.n_fft, self.hop, boundary=boundary, fs=RATE
         )
-        _, _, stft_l = signal.stft(left, **kwargs)
-        _, _, stft_r = signal.stft(right, **kwargs)
-        return stft_l.astype(np.complex64), stft_r.astype(np.complex64)
+        stft_r, _, _ = stft_torch_compatible(
+            right, self.n_fft, self.hop, boundary=boundary, fs=RATE
+        )
+        return stft_l, stft_r, window, scale
 
-    def _istft_stereo(self, stft_l, stft_r, boundary: str, length: int):
-        np = self.np
-        signal = self.scipy_signal
-        window = np.hanning(self.n_fft).astype(np.float32)
-        kwargs = dict(
-            fs=RATE,
+    def _istft_stereo(self, stft_l, stft_r, boundary: str, length: int, window, scale: float):
+        left = istft_torch_compatible(
+            stft_l,
+            self.n_fft,
+            self.hop,
+            boundary=boundary,
+            length=length,
             window=window,
-            nperseg=self.n_fft,
-            noverlap=self.n_fft - self.hop,
-            nfft=self.n_fft,
-            boundary=boundary if boundary in ("even", "zeros", "odd", "constant") else None,
-            input_onesided=True,
+            scale=scale,
+            fs=RATE,
         )
-        _, left = signal.istft(stft_l, **kwargs)
-        _, right = signal.istft(stft_r, **kwargs)
-        left = np.asarray(left, dtype=np.float32)[:length]
-        right = np.asarray(right, dtype=np.float32)[:length]
-        if len(left) < length:
-            left = np.pad(left, (0, length - len(left)))
-        if len(right) < length:
-            right = np.pad(right, (0, length - len(right)))
+        right = istft_torch_compatible(
+            stft_r,
+            self.n_fft,
+            self.hop,
+            boundary=boundary,
+            length=length,
+            window=window,
+            scale=scale,
+            fs=RATE,
+        )
         return left, right
 
     def _separate_umx(self, left, right):
         np = self.np
-        stft_l, stft_r = self._stft_stereo(left, right, boundary="even")
-        # shapes: (freq, time) — freq should be 2049 for n_fft=4096
+        stft_l, stft_r, window, scale = self._stft_stereo(left, right, boundary="even")
         mag_l = np.abs(stft_l)
         mag_r = np.abs(stft_r)
         mag = np.stack([mag_l, mag_r], axis=0)[None, ...].astype(np.float32)  # [1,2,F,T]
@@ -261,21 +240,22 @@ class Separator:
         voc_mag = np.asarray(voc_mag, dtype=np.float32)
         if voc_mag.ndim == 4:
             voc_mag = voc_mag[0]
-        # ratio mask per channel
         eps = 1e-10
         ratio_l = np.clip(voc_mag[0] / np.maximum(mag_l, eps), 0.0, 1.0)
         ratio_r = np.clip(voc_mag[1] / np.maximum(mag_r, eps), 0.0, 1.0)
         voc_l = stft_l * ratio_l
         voc_r = stft_r * ratio_r
-        v_l, v_r = self._istft_stereo(voc_l, voc_r, boundary="even", length=len(left))
+        v_l, v_r = self._istft_stereo(
+            voc_l, voc_r, boundary="even", length=len(left), window=window, scale=scale
+        )
         return v_l, v_r
 
     def _separate_mdx(self, left, right):
         np = self.np
-        dim_f = int(self.cfg["dim_f"])
-        dim_t = int(self.cfg["dim_t"])
-        stft_l, stft_r = self._stft_stereo(left, right, boundary="zeros")
-        # Trim/pad to dim_f x dim_t
+        dim_f = int(self.dim_f)
+        dim_t = int(self.dim_t)
+        stft_l, stft_r, window, scale = self._stft_stereo(left, right, boundary="zeros")
+
         def fit(spec):
             f, t = spec.shape
             out = np.zeros((dim_f, dim_t), dtype=np.complex64)
@@ -286,26 +266,24 @@ class Separator:
 
         sl = fit(stft_l)
         sr = fit(stft_r)
-        inp = np.stack(
-            [sl.real, sr.real, sl.imag, sr.imag],
-            axis=0,
-        )[None, ...].astype(np.float32)  # [1,4,dim_f,dim_t]
+        # UVR MDX-Net layout: [real_L, imag_L, real_R, imag_R]
+        channels = pack_mdx_input(sl.real, sl.imag, sr.real, sr.imag)
+        inp = np.stack(channels, axis=0)[None, ...].astype(np.float32)
         inp_name = self.cfg.get("input_name") or "input"
         out = self.session.run(None, {inp_name: inp})[0]
         out = np.asarray(out, dtype=np.float32)
         if out.ndim == 4:
             out = out[0]
-        # out channels: real_L, real_R, imag_L, imag_R (instrumental stem)
-        stem_l = out[0] + 1j * out[2]
-        stem_r = out[1] + 1j * out[3]
-        # Reconstruct full-band STFT by placing dim_f bins back.
+        stem_l, stem_r = unpack_mdx_output(out)
         full_l = np.zeros_like(stft_l)
         full_r = np.zeros_like(stft_r)
         ff = min(dim_f, full_l.shape[0])
         tt = min(dim_t, full_l.shape[1])
         full_l[:ff, :tt] = stem_l[:ff, :tt]
         full_r[:ff, :tt] = stem_r[:ff, :tt]
-        s_l, s_r = self._istft_stereo(full_l, full_r, boundary="zeros", length=len(left))
+        s_l, s_r = self._istft_stereo(
+            full_l, full_r, boundary="zeros", length=len(left), window=window, scale=scale
+        )
         return s_l, s_r
 
     def separate_chunk(self, interleaved: List[float]) -> List[float]:
@@ -319,16 +297,23 @@ class Separator:
             stem_l, stem_r = self._separate_umx(left_a, right_a)
         mix = interleaved
         stem = interleave_stereo(stem_l.tolist(), stem_r.tolist())
-        # Smooth vocal level toward target once per chunk (no model reload).
-        self.vocal_level = smooth_vocal_level(self.vocal_level, self._target_vocal_level, alpha=0.35)
-        return blend_stems(mix, stem, self.vocal_level, self.stem_polarity)
+        # OLA already crossfades hops — apply the slider target immediately.
+        self.vocal_level = smooth_vocal_level(
+            self.vocal_level, self._target_vocal_level, alpha=1.0
+        )
+        return blend_stems(
+            mix,
+            stem,
+            self.vocal_level,
+            self.stem_polarity,
+            compensate=self.compensate,
+        )
 
     def push_pcm(self, data: bytes) -> bytes:
         """Accept arbitrary PCM bytes; return zero or more complete hop-sized frames."""
         if not data:
             return b""
         self._input_pcm.extend(data)
-        # Align to stereo frames.
         usable = len(self._input_pcm) - (len(self._input_pcm) % BYTES_PER_FRAME)
         if usable <= 0:
             return b""
@@ -338,20 +323,21 @@ class Separator:
         self._carry_frames.extend(floats)
 
         out_floats: List[float] = []
-        need = self.chunk_samples * 2  # interleaved
+        need = self.chunk_samples * 2
         hop_interleaved = self.hop_samples * 2
         fade_interleaved = self.fade_samples * 2
 
         while len(self._carry_frames) >= need:
             chunk = self._carry_frames[:need]
+            # Refresh vocal level every hop so slider moves land on the next chunk.
+            self._target_vocal_level = clamp_vocal_level(
+                read_control(self.control_path).get("vocal_level", self._target_vocal_level)
+            )
             processed = self.separate_chunk(chunk)
             if self._ola_tail is None:
-                # First chunk: emit the leading hop; keep the trailing fade for OLA.
                 out_floats.extend(processed[:hop_interleaved])
                 self._ola_tail = processed[hop_interleaved:]
             else:
-                # 50% overlap: fade == hop. Crossfade previous tail with the
-                # leading half of this chunk, then keep the trailing half.
                 mixed, _ = overlap_add_crossfade(
                     self._ola_tail[:fade_interleaved],
                     processed[:fade_interleaved],
@@ -359,11 +345,7 @@ class Separator:
                 )
                 out_floats.extend(mixed)
                 self._ola_tail = processed[hop_interleaved:]
-            # Advance input by hop.
             del self._carry_frames[:hop_interleaved]
-            self._target_vocal_level = clamp_vocal_level(
-                read_control(self.control_path).get("vocal_level", self._target_vocal_level)
-            )
 
         if not out_floats:
             return b""
@@ -373,40 +355,65 @@ class Separator:
 def run_worker(args: argparse.Namespace) -> int:
     mode = args.mode if args.mode in mode_configs() else "umx"
     sep = Separator(mode, args.models_dir, args.control, args.status)
+    outcome: Dict[str, Any] = {
+        "status": "off",
+        "enabled": False,
+        "error": None,
+        "vocal_level": 100,
+    }
+    rc = 0
     try:
-        sep.load()
-    except Exception as e:  # noqa: BLE001
-        log(f"load failed: {e}")
-        write_status(
-            args.status,
-            {
+        try:
+            sep.load()
+        except Exception as e:  # noqa: BLE001
+            log(f"load failed: {e}")
+            outcome = {
                 "status": "error",
                 "enabled": True,
-                "mode": mode,
-                "vocal_level": 100,
-                "latency_ms": mode_configs()[mode].get("latency_ms"),
-                "provider": None,
-                "worker_pid": os.getpid(),
                 "error": str(e),
-            },
-        )
-        return 1
+                "vocal_level": 100,
+            }
+            write_status(
+                args.status,
+                {
+                    "status": "error",
+                    "enabled": True,
+                    "mode": mode,
+                    "vocal_level": 100,
+                    "latency_ms": mode_configs()[mode].get("latency_ms"),
+                    "provider": None,
+                    "worker_pid": os.getpid(),
+                    "error": str(e),
+                },
+            )
+            return 1
 
-    # Unbuffered binary stdin/stdout
-    stdin = sys.stdin.buffer
-    stdout = sys.stdout.buffer
-    last_ctrl = 0.0
-    try:
+        outcome["vocal_level"] = round(sep._target_vocal_level)
+        stdin = sys.stdin.buffer
+        stdout = sys.stdout.buffer
+        last_ctrl = 0.0
         while True:
             now = time.time()
             if now - last_ctrl >= 0.2:
                 last_ctrl = now
                 if not sep.refresh_control():
                     log("control requested stop")
+                    outcome = {
+                        "status": "off",
+                        "enabled": False,
+                        "error": None,
+                        "vocal_level": round(sep._target_vocal_level),
+                    }
                     break
                 sep._set_status("active")
             chunk = stdin.read(BYTES_PER_FRAME * 4410)  # ~0.1 s
             if not chunk:
+                outcome = {
+                    "status": "off",
+                    "enabled": False,
+                    "error": None,
+                    "vocal_level": round(sep._target_vocal_level),
+                }
                 break
             out = sep.push_pcm(chunk)
             if out:
@@ -414,26 +421,54 @@ def run_worker(args: argparse.Namespace) -> int:
                 stdout.flush()
     except BrokenPipeError:
         log("stdout pipe closed")
+        outcome = {
+            "status": "off",
+            "enabled": False,
+            "error": None,
+            "vocal_level": round(getattr(sep, "_target_vocal_level", 100)),
+        }
     except Exception as e:  # noqa: BLE001
         log(f"runtime error: {e}")
         traceback.print_exc(file=sys.stderr)
+        outcome = {
+            "status": "error",
+            "enabled": True,
+            "error": str(e),
+            "vocal_level": round(getattr(sep, "_target_vocal_level", 100)),
+        }
         sep._set_status("error", error=str(e))
-        return 1
+        rc = 1
     finally:
-        write_status(
-            args.status,
-            {
-                "status": "off",
-                "enabled": False,
-                "mode": mode,
-                "vocal_level": round(sep._target_vocal_level),
-                "latency_ms": None,
-                "provider": None,
-                "worker_pid": None,
-                "error": None,
-            },
-        )
-    return 0
+        # Preserve error status — do not clobber it with "off" on crash.
+        if outcome.get("status") == "error":
+            write_status(
+                args.status,
+                {
+                    "status": "error",
+                    "enabled": True,
+                    "mode": mode,
+                    "vocal_level": outcome.get("vocal_level", 100),
+                    "latency_ms": mode_configs()[mode].get("latency_ms"),
+                    "provider": getattr(sep, "provider", None),
+                    "worker_pid": None,
+                    "error": outcome.get("error"),
+                },
+            )
+        else:
+            write_status(
+                args.status,
+                {
+                    "status": "off",
+                    "enabled": False,
+                    "mode": mode,
+                    "vocal_level": outcome.get("vocal_level", 100),
+                    "latency_ms": None,
+                    "provider": None,
+                    "worker_pid": None,
+                    "error": None,
+                },
+            )
+    return rc
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -461,7 +496,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    # Allow running from installed bin/ without package install.
     here = os.path.dirname(os.path.abspath(__file__))
     if here not in sys.path:
         sys.path.insert(0, here)

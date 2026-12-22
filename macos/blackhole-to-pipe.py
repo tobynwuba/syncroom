@@ -107,6 +107,25 @@ def read_control():
         return {}
 
 
+def read_status():
+    try:
+        with open(STATUS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+
+
+def control_fingerprint(ctrl):
+    """Match karaoke_dsp.karaoke_control_fingerprint (stdlib-only here)."""
+    ctrl = ctrl or {}
+    return (
+        bool(ctrl.get("enabled")),
+        str(ctrl.get("mode") or "umx"),
+        str(ctrl.get("updated_at") if ctrl.get("updated_at") is not None else ""),
+    )
+
+
 def default_status(**extra):
     payload = {
         "status": "off",
@@ -173,11 +192,38 @@ class KaraokeBridge:
         self._last_control_check = 0.0
         self._last_ctrl_mtime = None
         self._unavailable_logged = False
+        self._stopping = False
+        # After a non-zero worker exit, hold until the control fingerprint changes.
+        self._hold_error = False
+        self._hold_control_fp = None
 
     def available(self):
         py = os.path.expanduser(KARAOKE_PYTHON)
         worker = os.path.expanduser(KARAOKE_WORKER)
         return os.path.isfile(py) and os.access(py, os.X_OK) and os.path.isfile(worker)
+
+    def _clear_hold(self):
+        self._hold_error = False
+        self._hold_control_fp = None
+
+    def _enter_error_hold(self, ctrl, error_msg, mode, vocal_level):
+        self._hold_error = True
+        self._hold_control_fp = control_fingerprint(ctrl)
+        existing = read_status()
+        err = existing.get("error") if existing.get("status") == "error" else None
+        write_json(
+            STATUS_PATH,
+            default_status(
+                status="error",
+                enabled=True,
+                mode=mode,
+                vocal_level=vocal_level,
+                error=err or error_msg,
+                latency_ms=2500 if mode == "umx" else 6300,
+                latency_label="~2.5s latency" if mode == "umx" else "~6.3s latency",
+            ),
+        )
+        log(f"karaoke worker error hold: {err or error_msg}")
 
     def poll_control(self):
         now = time.time()
@@ -188,22 +234,19 @@ class KaraokeBridge:
             mtime = os.path.getmtime(CONTROL_PATH)
         except OSError:
             mtime = None
-        if mtime is not None and mtime == self._last_ctrl_mtime and self.proc is not None:
-            # Still re-check enabled flag lightly via cached path when worker alive
-            # so vocal_level-only edits do not respawn; worker reads those itself.
-            pass
         self._last_ctrl_mtime = mtime
 
         ctrl = read_control()
         want_enabled = bool(ctrl.get("enabled"))
         want_mode = ctrl.get("mode") if ctrl.get("mode") in ("umx", "mdx_kara") else "umx"
         vocal_level = ctrl.get("vocal_level", 100)
+        fp = control_fingerprint(ctrl)
 
         if not want_enabled:
+            self._clear_hold()
             if self.enabled or self.proc is not None:
                 self.stop("off")
             else:
-                # Keep status fresh while idle.
                 write_json(
                     STATUS_PATH,
                     default_status(
@@ -236,18 +279,39 @@ class KaraokeBridge:
             return
 
         self._unavailable_logged = False
+
+        # Reap a dead worker without crash-looping.
         if self.proc is not None and self.proc.poll() is not None:
             rc = self.proc.returncode
-            log(f"karaoke worker exited (rc={rc})")
             self.proc = None
             self.enabled = False
+            prev_mode = self.mode
             self.mode = None
+            self._primed = False
+            self._out_buf.clear()
+            if rc:
+                self._enter_error_hold(
+                    ctrl,
+                    f"karaoke worker exited (rc={rc})",
+                    prev_mode or want_mode,
+                    vocal_level,
+                )
+            else:
+                log("karaoke worker exited cleanly")
+
+        if self._hold_error:
+            if fp == self._hold_control_fp:
+                # Stay in error; keep passthrough until the UI changes control.
+                return
+            log("karaoke control changed after error; clearing hold")
+            self._clear_hold()
 
         if self.proc is None or want_mode != self.mode:
             self.start(want_mode, vocal_level)
 
     def start(self, mode, vocal_level=100):
-        self.stop(keep_status=True)
+        self.stop(keep_status=True, reason="restart")
+        self._clear_hold()
         py = os.path.expanduser(KARAOKE_PYTHON)
         worker = os.path.expanduser(KARAOKE_WORKER)
         models = os.path.expanduser(KARAOKE_MODELS)
@@ -257,16 +321,8 @@ class KaraokeBridge:
         env["KARAOKE_CONTROL"] = CONTROL_PATH
         env["KARAOKE_STATUS"] = STATUS_PATH
         env["KARAOKE_MODELS_DIR"] = models
-        # Ensure control file reflects enabled before worker starts.
-        write_json(
-            CONTROL_PATH,
-            {
-                "enabled": True,
-                "mode": mode,
-                "vocal_level": vocal_level,
-                "updated_at": time.time(),
-            },
-        )
+        # Do NOT rewrite the control file here — the UI owns it. Rewriting would
+        # bump updated_at and defeat error-hold fingerprinting.
         write_json(
             STATUS_PATH,
             default_status(
@@ -315,14 +371,17 @@ class KaraokeBridge:
             self.proc = None
             self.enabled = False
             self.mode = None
+            self._hold_error = True
+            self._hold_control_fp = control_fingerprint(read_control())
             return
-        # Drain worker stderr so the pipe cannot fill and block.
-        self._stderr_buf = bytearray()
 
         def _drain_stderr():
             try:
-                while self.proc and self.proc.stderr:
-                    line = self.proc.stderr.readline()
+                while True:
+                    proc = self.proc
+                    if proc is None or proc.stderr is None:
+                        break
+                    line = proc.stderr.readline()
                     if not line:
                         break
                     msg = line.decode("utf-8", "replace").rstrip()
@@ -339,9 +398,11 @@ class KaraokeBridge:
         self.mode = mode
         self._out_buf.clear()
         self._primed = False
+        self._stopping = False
 
     def stop(self, reason="off", keep_status=False):
         proc = self.proc
+        self._stopping = True
         self.proc = None
         self.enabled = False
         self.mode = None
@@ -350,24 +411,35 @@ class KaraokeBridge:
         if proc is None:
             if not keep_status:
                 write_json(STATUS_PATH, default_status(status="off"))
+            self._stopping = False
             return
-        log(f"stopping karaoke worker (reason={reason})")
+        if reason == "off":
+            log("stopping karaoke worker (reason=off)")
+        elif reason == "restart":
+            log("restarting karaoke worker")
+        else:
+            log(f"stopping karaoke worker (reason={reason})")
         try:
             if proc.stdin:
                 try:
                     proc.stdin.close()
                 except OSError:
                     pass
-            proc.terminate()
+            # Give a clean exit a moment (worker sees EOF on stdin).
             try:
-                proc.wait(timeout=3)
+                proc.wait(timeout=1.5)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=2)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
         except Exception as e:
             log(f"karaoke stop error: {e}")
         if not keep_status:
             write_json(STATUS_PATH, default_status(status="off"))
+        self._stopping = False
 
     def _read_available(self):
         if not self.proc or not self.proc.stdout:
@@ -388,6 +460,18 @@ class KaraokeBridge:
                 break
             self._out_buf.extend(chunk)
 
+    def _note_unexpected_pipe_close(self, detail):
+        """Worker died while still enabled — hold error, keep passthrough."""
+        ctrl = read_control()
+        mode = self.mode or ctrl.get("mode") or "umx"
+        vocal_level = ctrl.get("vocal_level", 100)
+        self.proc = None
+        self.enabled = False
+        self.mode = None
+        self._primed = False
+        self._out_buf.clear()
+        self._enter_error_hold(ctrl, detail, mode, vocal_level)
+
     def process(self, buf):
         """Return a list of CHUNK-sized PCM buffers to feed the gate.
 
@@ -396,24 +480,28 @@ class KaraokeBridge:
         Once the worker emits audio we switch to its output exclusively.
         """
         self.poll_control()
-        if not self.enabled or self.proc is None or self.proc.stdin is None:
+        if self._hold_error or not self.enabled or self.proc is None or self.proc.stdin is None:
             return [buf]
 
         try:
             self.proc.stdin.write(buf)
             self.proc.stdin.flush()
         except BrokenPipeError:
-            log("karaoke worker stdin closed")
-            self.stop("broken-pipe")
+            if self._stopping or not self.enabled:
+                # Intentional Off/restart — do not log as broken-pipe crash.
+                self.proc = None
+                return [buf]
+            self._note_unexpected_pipe_close("karaoke worker stdin closed unexpectedly")
             return [buf]
         except OSError as e:
-            log(f"karaoke stdin write failed: {e}")
-            self.stop("write-error")
+            if self._stopping or not self.enabled:
+                self.proc = None
+                return [buf]
+            self._note_unexpected_pipe_close(f"karaoke stdin write failed: {e}")
             return [buf]
 
-        # Allow the worker a brief moment to produce (model is chunked; often empty).
         self._read_available()
-        if not self._out_buf and self.proc.poll() is None:
+        if not self._out_buf and self.proc and self.proc.poll() is None:
             try:
                 fd = self.proc.stdout.fileno()
                 select.select([fd], [], [], 0.01)
@@ -430,7 +518,6 @@ class KaraokeBridge:
                 log("karaoke worker producing audio; leaving passthrough")
                 self._primed = True
             return out
-        # Warmup: keep the pipe alive with live passthrough until first output.
         if not self._primed:
             return [buf]
         return []

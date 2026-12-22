@@ -5,9 +5,11 @@ Used by karaoke_worker.py and by unit tests that mock the ONNX session.
 """
 from __future__ import annotations
 
+import json
 import math
+import os
 import struct
-from typing import Iterable, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # Match blackhole-to-pipe.py / OwnTone pipe format.
 RATE = 44100
@@ -33,6 +35,7 @@ def blend_stems(
     model_stem: Sequence[float],
     vocal_level: float,
     stem_polarity: str,
+    compensate: float = 1.0,
 ) -> List[float]:
     """Blend mix with a separated stem according to vocal_level (0..100).
 
@@ -40,19 +43,30 @@ def blend_stems(
       - "vocals": model_stem is the vocal stem; instrumental = mix - vocals
       - "instrumental": model_stem is instrumental; vocals = mix - instrumental
 
+    compensate: UVR-style gain applied to the extracted stem before blending
+    (e.g. 1.035 for UVR_MDXNET_KARA).
+
     output = instrumental + (vocal_level / 100) * vocals
     """
     if len(mix) != len(model_stem):
         raise ValueError("mix and model_stem must have the same length")
     level = clamp_vocal_level(vocal_level) / 100.0
     polarity = (stem_polarity or "vocals").strip().lower()
+    try:
+        gain = float(compensate)
+    except (TypeError, ValueError):
+        gain = 1.0
+    if not math.isfinite(gain) or gain == 0.0:
+        gain = 1.0
     out: List[float] = []
     if polarity == "instrumental":
-        for m, inst in zip(mix, model_stem):
+        for m, inst_raw in zip(mix, model_stem):
+            inst = inst_raw * gain
             vocals = m - inst
             out.append(inst + level * vocals)
     else:
-        for m, voc in zip(mix, model_stem):
+        for m, voc_raw in zip(mix, model_stem):
+            voc = voc_raw * gain
             instrumental = m - voc
             out.append(instrumental + level * voc)
     return out
@@ -63,6 +77,21 @@ def hann_window(length: int) -> List[float]:
         return [1.0] * max(0, length)
     # Periodic Hann (matches typical STFT COLA with 50% hop).
     return [0.5 - 0.5 * math.cos(2.0 * math.pi * i / length) for i in range(length)]
+
+
+def periodic_hann(n_fft: int) -> List[float]:
+    """Periodic Hann matching scipy.signal.windows.hann(n_fft, sym=False)."""
+    if n_fft <= 0:
+        return []
+    if n_fft == 1:
+        return [1.0]
+    # Periodic: period is n_fft (not n_fft-1 as in symmetric Hann).
+    return [0.5 - 0.5 * math.cos(2.0 * math.pi * i / n_fft) for i in range(n_fft)]
+
+
+def stft_window_sum(n_fft: int) -> float:
+    """Sum of the periodic Hann window — scipy.stft's implicit scale factor."""
+    return float(sum(periodic_hann(n_fft)))
 
 
 def overlap_add_crossfade(
@@ -83,8 +112,6 @@ def overlap_add_crossfade(
     if len(prev_tail) < fade_len or len(curr_head) < fade_len:
         raise ValueError("tails shorter than fade_len")
     win = hann_window(fade_len * 2)
-    # Second half of Hann fades prev out; first half fades curr in — but for
-    # equal-power 50% OLA on consecutive hops we use complementary halves of one Hann.
     fade_out = win[fade_len:]  # decreasing
     fade_in = win[:fade_len]  # increasing
     mixed = [
@@ -136,12 +163,116 @@ def interleave_stereo(left: Sequence[float], right: Sequence[float]) -> List[flo
     return out
 
 
-def frames_for_samples(num_samples: int, n_fft: int, hop: int, center: bool) -> int:
-    if center:
-        # With center=True / reflect-or-even pad of n_fft//2 on each side.
-        padded = num_samples + n_fft
-        return max(0, 1 + (padded - n_fft) // hop)
-    return max(0, 1 + (num_samples - n_fft) // hop) if num_samples >= n_fft else 0
+def pack_mdx_input(real_l, imag_l, real_r, imag_r):
+    """UVR MDX-Net channel order: [real_L, imag_L, real_R, imag_R]."""
+    return [real_l, imag_l, real_r, imag_r]
+
+
+def unpack_mdx_output(out_channels: Sequence) -> Tuple[Any, Any]:
+    """Unpack MDX-Net 4-channel stem to complex L/R spectrograms.
+
+    out_channels layout: [real_L, imag_L, real_R, imag_R]
+    """
+    if len(out_channels) < 4:
+        raise ValueError("MDX output must have 4 channels")
+    stem_l = out_channels[0] + 1j * out_channels[1]
+    stem_r = out_channels[2] + 1j * out_channels[3]
+    return stem_l, stem_r
+
+
+def shape_dim_as_int(value, fallback: int) -> int:
+    """Coerce an ONNX shape dim to int; keep fallback for symbolic dims."""
+    try:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return int(value)
+        if isinstance(value, str) and value.lstrip("-").isdigit():
+            return int(value)
+    except (TypeError, ValueError):
+        pass
+    return int(fallback)
+
+
+def parse_model_data_meta(
+    model_path: str,
+    models_dir: str | None = None,
+    default_polarity: str = "vocals",
+    default_compensate: float = 1.0,
+) -> Dict[str, Any]:
+    """Read UVR-style model_data.json next to the model or under models_dir."""
+    candidates: List[str] = []
+    base = os.path.dirname(model_path)
+    for name in ("model_data.json", "data.json"):
+        candidates.append(os.path.join(base, name))
+        sibling = model_path.rsplit(".", 1)[0] + "." + name
+        candidates.append(sibling)
+    if models_dir:
+        for name in ("model_data.json", "data.json"):
+            candidates.append(os.path.join(os.path.expanduser(models_dir), name))
+
+    meta: Dict[str, Any] = {
+        "stem_polarity": default_polarity,
+        "compensate": float(default_compensate),
+        "dim_f": None,
+        "dim_t": None,
+        "n_fft": None,
+        "source": None,
+    }
+    seen = set()
+    for candidate in candidates:
+        if candidate in seen or not os.path.isfile(candidate):
+            continue
+        seen.add(candidate)
+        try:
+            with open(candidate, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        meta["source"] = candidate
+
+        for key in ("stem", "target", "primary_stem", "output_stem"):
+            val = data.get(key)
+            if isinstance(val, str):
+                low = val.strip().lower()
+                if "instrument" in low or low in ("inst", "no_vocals", "karaoke"):
+                    meta["stem_polarity"] = "instrumental"
+                elif "vocal" in low:
+                    meta["stem_polarity"] = "vocals"
+                break
+
+        if "compensate" in data:
+            try:
+                meta["compensate"] = float(data["compensate"])
+            except (TypeError, ValueError):
+                pass
+
+        if "mdx_dim_f_set" in data:
+            try:
+                meta["dim_f"] = int(data["mdx_dim_f_set"])
+            except (TypeError, ValueError):
+                pass
+        # mdx_dim_t_set is often log2(dim_t) in UVR (e.g. 8 → 256); do not
+        # treat it as a raw frame count. Prefer ONNX input shape for dim_t.
+
+        if "mdx_n_fft_scale_set" in data:
+            try:
+                meta["n_fft"] = int(data["mdx_n_fft_scale_set"])
+            except (TypeError, ValueError):
+                pass
+
+        break
+    return meta
+
+
+def karaoke_control_fingerprint(ctrl: Optional[Dict[str, Any]]) -> Tuple[bool, str, str]:
+    """Fingerprint used by the bridge to decide whether to clear an error hold."""
+    ctrl = ctrl or {}
+    return (
+        bool(ctrl.get("enabled")),
+        str(ctrl.get("mode") or "umx"),
+        str(ctrl.get("updated_at") if ctrl.get("updated_at") is not None else ""),
+    )
 
 
 def mode_configs():
@@ -157,6 +288,7 @@ def mode_configs():
             "chunk_seconds": 2.0,
             "overlap": 0.5,
             "stem_polarity": "vocals",
+            "compensate": 1.0,
             "input_name": "magnitude",
             "providers": ["CPUExecutionProvider"],
             "latency_ms": 2500,
@@ -168,13 +300,16 @@ def mode_configs():
             "model_relpath": "UVR_MDXNET_KARA.onnx",
             "n_fft": 6144,
             "hop": 1024,
-            "dim_f": 3072,
+            # UVR_MDXNET_KARA.onnx input is [1, 4, 2048, 256] (not 3072).
+            "dim_f": 2048,
             "dim_t": 256,
             "boundary": "zeros",
             # hop * (dim_t - 1) = 261_120 samples ≈ 5.921 s at 44.1 kHz
             "chunk_samples": 1024 * (256 - 1),
             "overlap": 0.5,
-            "stem_polarity": "instrumental",
+            # Verified via model_data.json: primary_stem=Vocals, compensate=1.035
+            "stem_polarity": "vocals",
+            "compensate": 1.035,
             "input_name": "input",
             "providers": ["CoreMLExecutionProvider", "CPUExecutionProvider"],
             "latency_ms": 6300,
@@ -202,8 +337,12 @@ def apply_passthrough(pcm: bytes) -> bytes:
     return pcm
 
 
-def smooth_vocal_level(current: float, target: float, alpha: float = 0.15) -> float:
-    """One-pole smoother so slider moves do not click."""
+def smooth_vocal_level(current: float, target: float, alpha: float = 1.0) -> float:
+    """Approach target vocal level. alpha=1 applies the target immediately.
+
+    Overlap-add already crossfades consecutive chunks, so the live slider can
+    snap to the target each hop without clicks.
+    """
     c = clamp_vocal_level(current)
     t = clamp_vocal_level(target)
     a = min(1.0, max(0.0, float(alpha)))
@@ -221,6 +360,68 @@ def split_bytes_into_chunks(buf: bytes, chunk_size: int) -> Tuple[List[bytes], b
     return out, buf[i:]
 
 
+def stft_torch_compatible(x, n_fft: int, hop: int, boundary: str, fs: int = RATE):
+    """STFT matching unnormalized torch.stft + periodic Hann.
+
+    scipy.signal.stft divides by window.sum(); multiply back so ONNX models
+    trained against torch.stft magnitudes see the expected scale.
+
+    Returns (stft_complex, window, scale) where scale == float(window.sum()).
+    Requires numpy + scipy.
+    """
+    import numpy as np
+    from scipy import signal as scipy_signal
+
+    x = np.asarray(x, dtype=np.float32)
+    window = scipy_signal.windows.hann(n_fft, sym=False).astype(np.float32)
+    scale = float(window.sum())
+    kwargs = dict(
+        fs=fs,
+        window=window,
+        nperseg=n_fft,
+        noverlap=n_fft - hop,
+        nfft=n_fft,
+        boundary=boundary if boundary in ("even", "zeros", "odd", "constant") else None,
+        padded=True,
+        return_onesided=True,
+    )
+    _, _, stft = scipy_signal.stft(x, **kwargs)
+    stft = stft.astype(np.complex64) * scale
+    return stft, window, scale
+
+
+def istft_torch_compatible(
+    stft,
+    n_fft: int,
+    hop: int,
+    boundary: str,
+    length: int,
+    window,
+    scale: float,
+    fs: int = RATE,
+):
+    """Inverse of stft_torch_compatible (divide out the torch-compat scale first)."""
+    import numpy as np
+    from scipy import signal as scipy_signal
+
+    scale = float(scale) if scale else 1.0
+    stft_in = np.asarray(stft, dtype=np.complex64) / scale
+    kwargs = dict(
+        fs=fs,
+        window=window,
+        nperseg=n_fft,
+        noverlap=n_fft - hop,
+        nfft=n_fft,
+        boundary=boundary if boundary in ("even", "zeros", "odd", "constant") else None,
+        input_onesided=True,
+    )
+    _, y = scipy_signal.istft(stft_in, **kwargs)
+    y = np.asarray(y, dtype=np.float32)[:length]
+    if len(y) < length:
+        y = np.pad(y, (0, length - len(y)))
+    return y
+
+
 __all__ = [
     "RATE",
     "CHANNELS",
@@ -229,15 +430,24 @@ __all__ = [
     "clamp_vocal_level",
     "blend_stems",
     "hann_window",
+    "periodic_hann",
+    "stft_window_sum",
     "overlap_add_crossfade",
     "int16_bytes_to_float_interleaved",
     "float_interleaved_to_int16_bytes",
     "deinterleave_stereo",
     "interleave_stereo",
+    "pack_mdx_input",
+    "unpack_mdx_output",
+    "shape_dim_as_int",
+    "parse_model_data_meta",
+    "karaoke_control_fingerprint",
     "mode_configs",
     "chunk_samples_for_mode",
     "hop_samples_for_mode",
     "apply_passthrough",
     "smooth_vocal_level",
     "split_bytes_into_chunks",
+    "stft_torch_compatible",
+    "istft_torch_compatible",
 ]
