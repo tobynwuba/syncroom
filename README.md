@@ -46,44 +46,64 @@ I built this for my own flat: KEF LSX II speakers over AirPlay 2, a Google Home 
 
 ## Requirements
 
-- An Apple Silicon Mac running macOS, logged in as the user that stays on screen (audio follows the active console user).
-- Xcode Command Line Tools (xcode-select --install) to build the helpers and OwnTone.
-- [Homebrew](https://brew.sh/) packages: ffmpeg, pulseaudio, node, and the build dependencies for OwnTone (including bison and flex).
-- [BlackHole 2ch](https://existential.audio/blackhole/).
-- [OwnTone](https://github.com/owntone/owntone-server) 29.4, built from source with --enable-chromecast --with-pulseaudio and [libinotify-kqueue](https://github.com/libinotify-kqueue/libinotify-kqueue).
-- [Spotify Soloist](https://developer.spotify.com/) and a Soloist API key from Spotify. Soloist is not included here.
+- A Mac running macOS, logged in as the user that stays on screen (audio follows the active console user). Apple Silicon is required for Spotify Soloist; OwnTone, BlackHole and the SyncRoom UI also build on Intel.
+- Xcode Command Line Tools (`xcode-select --install`) to build the helpers and OwnTone.
+- [Homebrew](https://brew.sh/).
+- [Spotify Soloist](https://developer.spotify.com/) and a Soloist API key from Spotify (Apple Silicon only). Soloist is not included in this repository.
 - For calibration: Python 3 with numpy, and ffmpeg.
 
 ## Quickstart
 
-The layout assumed by the templates is:
+~~~
+git clone https://github.com/tobynwuba/syncroom.git
+cd syncroom
+./install.sh
+~~~
+
+`install.sh` installs Homebrew dependencies (including BlackHole 2ch), builds OwnTone 29.4 with the SyncRoom pulse patch, builds the macOS helpers, installs the SyncRoom UI, loads the LaunchAgents, and writes `~/audio/syncroom-config.json` from speakers OwnTone discovers on the LAN.
+
+Two interactive prompts:
+
+1. **Microphone permission** — macOS asks once so `blackhole-capture` can read the BlackHole loopback. Click Allow.
+2. **Soloist API key + Spotify Connect** — the installer opens Spotify's developer dashboard, runs `soloist setup-api-key`, then `soloist --pair` so you can tap **SyncRoom** in the Spotify app.
+
+When it finishes, open `http://localhost:8080` (or `http://<mac-lan-ip>:8080` from your phone) and optionally add it to the home screen as a PWA. Uninstall with `./uninstall.sh`.
+
+Useful flags: `--prefix <dir>` (default `$HOME/audio`), `--skip-owntone-build`, `--skip-soloist`, `--help`.
+
+### Install layout
 
 ~~~
 ~/audio/
-  owntone/        OwnTone prefix (bin, etc, media, sbin, var), helpers in bin/
-  soloist/        Soloist binary, data, cache, logs
-  ui/             SyncRoom server and PWA
+  owntone/               OwnTone prefix (bin, etc, media, sbin, var), helpers in bin/
+  soloist/               Soloist binary, data, cache, logs
+  ui/                    SyncRoom server and PWA
+  syncroom-config.json   UI config (auto-filled presets from discovered outputs)
 ~~~
 
-1. **Install BlackHole 2ch** and set it to 44.1 kHz: blackhole-rate 44100.
-2. **Build OwnTone 29.4** into ~/audio/owntone, applying the patch in patches/ first (see below).
-3. **Build the helpers**: cd macos && make install puts blackhole-capture, coreaudio-id, blackhole-rate and blackhole-to-pipe.py in ~/audio/owntone/bin.
-4. **Create the pipe**: mkfifo ~/audio/owntone/media/spotify.pipe.
-5. **Install Soloist** into ~/audio/soloist/bin from Spotify's official download, following Spotify's instructions for the API key.
-6. **Copy the templates**, replacing YOUR_USER with your macOS user name:
-   - templates/owntone.conf.example to ~/audio/owntone/etc/owntone.conf, with your speaker names and offsets.
-   - templates/start-soloist.sh.example to ~/audio/soloist/bin/start-soloist.sh.
-   - templates/scripts/*.example to ~/audio/owntone/bin/ (drop the .example suffix).
-   - templates/launchd/*.plist.example to ~/Library/LaunchAgents/ as com.$USER.<name>.plist.
-   - macos/update-soloist.sh to ~/audio/soloist/bin/.
-7. **Copy ui/** to ~/audio/ui, then copy ui/config.example.json to ui/config.json and set your OwnTone output names, presets and launchd label.
+### Manual install (optional)
+
+If you prefer to wire each piece yourself, or to customise paths before the first LaunchAgent load:
+
+1. **Install BlackHole 2ch** and set it to 44.1 kHz: `blackhole-rate 44100`.
+2. **Build OwnTone 29.4** into `~/audio/owntone`, applying the patch in `patches/` first (see below). OwnTone needs `--enable-chromecast --with-pulseaudio` and [libinotify-kqueue](https://github.com/libinotify-kqueue/libinotify-kqueue).
+3. **Build the helpers**: `cd macos && make install` puts `blackhole-capture`, `coreaudio-id`, `blackhole-rate` and `blackhole-to-pipe.py` in `~/audio/owntone/bin`.
+4. **Create the pipe**: `mkfifo ~/audio/owntone/media/spotify.pipe`.
+5. **Install Soloist** into `~/audio/soloist/bin` from Spotify's official download, following Spotify's instructions for the API key.
+6. **Copy the templates**, replacing `YOUR_USER` with your macOS user name:
+   - `templates/owntone.conf.example` to `~/audio/owntone/etc/owntone.conf`, with your speaker names and offsets.
+   - `templates/start-soloist.sh.example` to `~/audio/soloist/bin/start-soloist.sh`.
+   - `templates/scripts/*.example` to `~/audio/owntone/bin/` (drop the `.example` suffix).
+   - `templates/launchd/*.plist.example` to `~/Library/LaunchAgents/` as `com.$USER.<name>.plist`.
+   - `macos/update-soloist.sh` to `~/audio/soloist/bin/`.
+7. **Copy `ui/`** to `~/audio/ui`, then copy `ui/config.example.json` to `~/audio/syncroom-config.json` (or `ui/config.json`) and set your OwnTone output names, presets and launchd label. Point the UI LaunchAgent at it with `CONFIG_PATH`.
 8. **Load the LaunchAgents** in order: PulseAudio, OwnTone, the BlackHole bridge, Soloist, the Soloist updater, and the UI.
 
    ~~~
    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.$USER.pulseaudio.plist
    ~~~
 
-9. Open http://<mac-address>:8080 and add it to your home screen to install the PWA.
+9. Open `http://<mac-lan-ip>:8080` and add it to your home screen to install the PWA.
 10. Calibrate the offsets (see below).
 
 ## macOS gotchas
@@ -156,6 +176,8 @@ My results: the aux speaker was 6 ms behind the AirPlay 2 speakers, so offset_ms
 ## Repository layout
 
 ~~~
+install.sh      One-command macOS installer (narrated steps, LaunchAgents, discovery)
+uninstall.sh    Matching uninstaller (bootout LaunchAgents; optional prefix delete)
 ui/             SyncRoom server (server.mjs), sync-health helpers, PWA assets,
                 config.example.json, test-sync-health.mjs
 macos/          blackhole-capture, coreaudio-id, blackhole-rate, blackhole-to-pipe.py,
