@@ -1,0 +1,790 @@
+#!/usr/bin/env bash
+# SyncRoom one-command installer for macOS (Apple Silicon and Intel).
+#
+# Installs OwnTone 29.4 (with the SyncRoom pulse patch), BlackHole helpers,
+# LaunchAgents, SyncRoom UI, and (on Apple Silicon) Spotify Soloist.
+#
+# Usage:
+#   ./install.sh
+#   ./install.sh --prefix "$HOME/audio"
+#   ./install.sh --skip-owntone-build --skip-soloist
+#   ./install.sh --help
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PREFIX="${HOME}/audio"
+SKIP_OWNTONE_BUILD=0
+SKIP_SOLOIST=0
+TOTAL_STEPS=9
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+info() {
+  echo "$*"
+}
+
+step() {
+  local n="$1"
+  shift
+  echo
+  echo "[${n}/${TOTAL_STEPS}] $*"
+  echo "----------------------------------------"
+}
+
+usage() {
+  cat <<'EOF'
+SyncRoom installer for macOS
+
+Usage:
+  ./install.sh [options]
+
+Options:
+  --prefix <dir>         Install root (default: $HOME/audio)
+  --skip-owntone-build   Reuse an existing OwnTone install under <prefix>/owntone
+  --skip-soloist         Skip Soloist download, API key, and Spotify Connect pairing
+  -h, --help             Show this help
+
+Layout under --prefix:
+  owntone/               OwnTone prefix, helpers, pipe, conf
+  soloist/               Soloist binary, data, cache, logs
+  ui/                    SyncRoom server and PWA
+  syncroom-config.json   UI config (auto-discovered speakers)
+
+Interactive steps:
+  1. Microphone permission for blackhole-capture (macOS TCC prompt)
+  2. Soloist API key + Spotify Connect pairing (unless --skip-soloist)
+EOF
+}
+
+ask_confirm() {
+  local prompt="$1"
+  local reply=""
+  if [[ ! -t 0 ]]; then
+    echo "${prompt} [non-interactive: assuming no]"
+    return 1
+  fi
+  read -r -p "${prompt} [y/N] " reply || true
+  [[ "${reply}" == "y" || "${reply}" == "Y" || "${reply}" == "yes" ]]
+}
+
+pause_enter() {
+  local message="$1"
+  if [[ ! -t 0 ]]; then
+    info "(non-interactive stdin; skipping wait: ${message})"
+    return 0
+  fi
+  read -r -p "${message}" _ || true
+}
+
+# Replace YOUR_USER /Users/YOUR_USER/audio and Homebrew paths in a template.
+# Args: src dest
+render_template() {
+  local src="$1"
+  local dest="$2"
+  local brew_bin
+  brew_bin="$(brew --prefix)/bin"
+  # Prefer Apple Silicon brew path in templates; rewrite for the active prefix.
+  sed \
+    -e "s|YOUR_USER|${USER}|g" \
+    -e "s|/Users/YOUR_USER/audio|${PREFIX}|g" \
+    -e "s|/opt/homebrew/bin|${brew_bin}|g" \
+    -e "s|/usr/local/bin/node|${NODE_BIN}|g" \
+    "${src}" >"${dest}"
+}
+
+launch_agent_label() {
+  echo "com.${USER}.$1"
+}
+
+launch_agent_path() {
+  echo "${HOME}/Library/LaunchAgents/com.${USER}.$1.plist"
+}
+
+bootstrap_agent() {
+  local name="$1"
+  local plist
+  local label
+  local domain
+  plist="$(launch_agent_path "${name}")"
+  label="$(launch_agent_label "${name}")"
+  domain="gui/$(id -u)"
+
+  [[ -f "${plist}" ]] || die "missing LaunchAgent plist: ${plist}"
+
+  launchctl bootout "${domain}/${label}" >/dev/null 2>&1 || true
+  launchctl bootstrap "${domain}" "${plist}"
+  info "  loaded ${label}"
+}
+
+# ---------------------------------------------------------------------------
+# Args
+# ---------------------------------------------------------------------------
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --prefix)
+      [[ $# -ge 2 ]] || die "--prefix requires a directory"
+      PREFIX="$2"
+      shift 2
+      ;;
+    --skip-owntone-build)
+      SKIP_OWNTONE_BUILD=1
+      shift
+      ;;
+    --skip-soloist)
+      SKIP_SOLOIST=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown option: $1 (try --help)"
+      ;;
+  esac
+done
+
+# Expand a user-typed leading "~/..." without relying on shell tilde expansion.
+if [[ "${PREFIX:0:1}" == "~" ]]; then
+  if [[ "${#PREFIX}" -eq 1 ]]; then
+    PREFIX="${HOME}"
+  elif [[ "${PREFIX:1:1}" == "/" ]]; then
+    PREFIX="${HOME}/${PREFIX:2}"
+  fi
+fi
+if [[ "${PREFIX}" != /* ]]; then
+  PREFIX="${PWD%/}/${PREFIX}"
+fi
+# Collapse . / .. without requiring the path to exist.
+PREFIX="$(
+  python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "${PREFIX}" 2>/dev/null \
+    || echo "${PREFIX}"
+)"
+
+OWNTONE_PREFIX="${PREFIX}/owntone"
+SOLOIST_PREFIX="${PREFIX}/soloist"
+UI_PREFIX="${PREFIX}/ui"
+CONFIG_PATH="${PREFIX}/syncroom-config.json"
+BUILD_DIR="${PREFIX}/.build"
+PATCH_FILE="${REPO_ROOT}/patches/owntone-pulse-null-stream-flush.patch"
+OWNTONE_VERSION="29.4"
+OWNTONE_TARBALL_URL="https://github.com/owntone/owntone-server/releases/download/${OWNTONE_VERSION}/owntone-${OWNTONE_VERSION}.tar.xz"
+LIBINOTIFY_REPO="https://github.com/libinotify-kqueue/libinotify-kqueue.git"
+SOLOIST_CDN_BASE="https://soloist-builds.spotifycdn.com"
+SOLOIST_PORTAL_URL="https://developer.spotify.com/dashboard"
+SOLOIST_DOCS_URL="https://developer.spotify.com/documentation/soloist/tutorials/getting-started"
+ARCH="$(uname -m 2>/dev/null || echo unknown)"
+NODE_BIN="node"
+
+info "SyncRoom installer"
+info "  repo:   ${REPO_ROOT}"
+info "  prefix: ${PREFIX}"
+info "  arch:   ${ARCH}"
+
+# ---------------------------------------------------------------------------
+# [1/9] Prerequisites
+# ---------------------------------------------------------------------------
+
+step 1 "Checking macOS, Xcode Command Line Tools, and Homebrew"
+
+[[ "$(uname -s)" == "Darwin" ]] || die "this installer only supports macOS (uname = $(uname -s))"
+
+if ! xcode-select -p >/dev/null 2>&1; then
+  die "Xcode Command Line Tools are not installed. Run: xcode-select --install"
+fi
+info "  Xcode CLT: $(xcode-select -p)"
+
+if ! command -v brew >/dev/null 2>&1; then
+  die "Homebrew is not installed. Install it from https://brew.sh/ then re-run."
+fi
+info "  Homebrew: $(brew --prefix) ($(brew --version | head -1))"
+
+# Ensure brew binaries are on PATH for the rest of this script.
+eval "$(brew shellenv)"
+
+if command -v node >/dev/null 2>&1; then
+  NODE_BIN="$(command -v node)"
+elif [[ -x "$(brew --prefix)/bin/node" ]]; then
+  NODE_BIN="$(brew --prefix)/bin/node"
+fi
+
+mkdir -p \
+  "${OWNTONE_PREFIX}/"{bin,etc,media,sbin,var/{cache/owntone,log,run}} \
+  "${SOLOIST_PREFIX}/"{bin,data,cache,log} \
+  "${UI_PREFIX}" \
+  "${BUILD_DIR}" \
+  "${HOME}/Library/LaunchAgents"
+
+# ---------------------------------------------------------------------------
+# [2/9] Homebrew dependencies
+# ---------------------------------------------------------------------------
+
+step 2 "Installing Homebrew packages"
+
+# Runtime + OwnTone build dependencies. Package names match Homebrew formulae
+# (confuse, not libconfuse; libmxml, not mxml). blackhole-2ch is a cask.
+BREW_FORMULAE=(
+  pulseaudio
+  ffmpeg
+  node
+  autoconf
+  automake
+  libtool
+  pkg-config
+  gettext
+  gperf
+  bison
+  flex
+  libevent
+  confuse
+  libunistring
+  libplist
+  libsodium
+  libgcrypt
+  json-c
+  sqlite
+  libmxml
+  protobuf-c
+  libwebsockets
+  curl
+  gnutls
+  openssl
+  libantlr3c
+)
+
+info "  formulae: ${BREW_FORMULAE[*]}"
+brew install "${BREW_FORMULAE[@]}"
+
+info "  cask: blackhole-2ch (virtual loopback device)"
+if brew list --cask blackhole-2ch >/dev/null 2>&1; then
+  info "  blackhole-2ch already installed"
+else
+  brew install --cask blackhole-2ch
+  info "  Note: BlackHole may ask for an admin password and can require a reboot"
+  info "  before the CoreAudio device appears."
+fi
+
+# Refresh node path after brew install.
+if [[ -x "$(brew --prefix)/bin/node" ]]; then
+  NODE_BIN="$(brew --prefix)/bin/node"
+elif command -v node >/dev/null 2>&1; then
+  NODE_BIN="$(command -v node)"
+else
+  die "node was not found after brew install"
+fi
+info "  node: ${NODE_BIN}"
+
+# ---------------------------------------------------------------------------
+# [3/9] OwnTone 29.4 + patch
+# ---------------------------------------------------------------------------
+
+step 3 "Building OwnTone ${OWNTONE_VERSION} (with SyncRoom pulse patch)"
+
+if [[ "${SKIP_OWNTONE_BUILD}" -eq 1 ]]; then
+  [[ -x "${OWNTONE_PREFIX}/sbin/owntone" ]] \
+    || die "--skip-owntone-build set but ${OWNTONE_PREFIX}/sbin/owntone is missing"
+  info "  skipping OwnTone build (--skip-owntone-build)"
+else
+  [[ -f "${PATCH_FILE}" ]] || die "missing patch: ${PATCH_FILE}"
+
+  # Homebrew bison/flex are keg-only; OwnTone's ylwrap may not honor PATH alone,
+  # so expose them via a small tools dir at the front of PATH and via YACC/LEX.
+  TOOLS_DIR="${BUILD_DIR}/tools"
+  mkdir -p "${TOOLS_DIR}"
+  ln -sfn "$(brew --prefix bison)/bin/bison" "${TOOLS_DIR}/bison"
+  ln -sfn "$(brew --prefix flex)/bin/flex" "${TOOLS_DIR}/flex"
+  PATH="${TOOLS_DIR}:$(brew --prefix)/bin:${PATH}"
+  export PATH
+  YACC="${TOOLS_DIR}/bison"
+  LEX="${TOOLS_DIR}/flex"
+  export YACC LEX
+  ACLOCAL_PATH="$(brew --prefix)/share/gettext/m4${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
+  PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig:${OWNTONE_PREFIX}/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+  CFLAGS="-I$(brew --prefix)/include -I$(brew --prefix sqlite)/include -I${OWNTONE_PREFIX}/include ${CFLAGS:-}"
+  LDFLAGS="-L$(brew --prefix)/lib -L$(brew --prefix sqlite)/lib -L${OWNTONE_PREFIX}/lib ${LDFLAGS:-}"
+  CPPFLAGS="-I$(brew --prefix)/include -I${OWNTONE_PREFIX}/include ${CPPFLAGS:-}"
+  export ACLOCAL_PATH PKG_CONFIG_PATH CFLAGS LDFLAGS CPPFLAGS
+
+  # libinotify-kqueue (not in Homebrew) into the OwnTone prefix.
+  if [[ ! -f "${OWNTONE_PREFIX}/lib/pkgconfig/libinotify.pc" ]] \
+    && [[ ! -f "${OWNTONE_PREFIX}/include/sys/inotify.h" ]]; then
+    info "  building libinotify-kqueue into ${OWNTONE_PREFIX}"
+    rm -rf "${BUILD_DIR}/libinotify-kqueue"
+    git clone --depth 1 "${LIBINOTIFY_REPO}" "${BUILD_DIR}/libinotify-kqueue"
+    (
+      cd "${BUILD_DIR}/libinotify-kqueue"
+      autoreconf -fvi
+      ./configure --prefix="${OWNTONE_PREFIX}"
+      make -j"$(sysctl -n hw.ncpu 2>/dev/null || echo 2)"
+      make install
+    )
+  else
+    info "  libinotify already present under ${OWNTONE_PREFIX}"
+  fi
+
+  info "  downloading OwnTone ${OWNTONE_VERSION}"
+  TARBALL="${BUILD_DIR}/owntone-${OWNTONE_VERSION}.tar.xz"
+  if [[ ! -f "${TARBALL}" ]]; then
+    curl -fsSL --retry 3 -o "${TARBALL}" "${OWNTONE_TARBALL_URL}"
+  fi
+  rm -rf "${BUILD_DIR}/owntone-${OWNTONE_VERSION}"
+  tar -xJf "${TARBALL}" -C "${BUILD_DIR}"
+  SRC="${BUILD_DIR}/owntone-${OWNTONE_VERSION}"
+  [[ -d "${SRC}" ]] || die "unexpected tarball layout (missing ${SRC})"
+
+  info "  applying ${PATCH_FILE}"
+  (
+    cd "${SRC}/src/outputs"
+    # Idempotent: reverse-check, then apply if needed.
+    if patch -p0 -N --dry-run <"${PATCH_FILE}" >/dev/null 2>&1; then
+      patch -p0 <"${PATCH_FILE}"
+    elif patch -p0 -R --dry-run <"${PATCH_FILE}" >/dev/null 2>&1; then
+      info "  patch already applied"
+    else
+      die "could not apply OwnTone pulse patch"
+    fi
+  )
+
+  info "  configuring OwnTone --enable-chromecast --with-pulseaudio"
+  (
+    cd "${SRC}"
+    autoreconf -fi
+    ./configure \
+      --prefix="${OWNTONE_PREFIX}" \
+      --sysconfdir="${OWNTONE_PREFIX}/etc" \
+      --localstatedir="${OWNTONE_PREFIX}/var" \
+      --enable-chromecast \
+      --with-pulseaudio
+    make -j"$(sysctl -n hw.ncpu 2>/dev/null || echo 2)"
+    make install
+  )
+  info "  OwnTone installed to ${OWNTONE_PREFIX}/sbin/owntone"
+fi
+
+# FIFO for the BlackHole bridge.
+PIPE="${OWNTONE_PREFIX}/media/spotify.pipe"
+if [[ -p "${PIPE}" ]]; then
+  info "  pipe already exists: ${PIPE}"
+elif [[ -e "${PIPE}" ]]; then
+  die "${PIPE} exists but is not a FIFO"
+else
+  mkfifo "${PIPE}"
+  info "  created FIFO ${PIPE}"
+fi
+
+# OwnTone config from template (paths + user filled in). Keep existing conf.
+OWNTONE_CONF="${OWNTONE_PREFIX}/etc/owntone.conf"
+if [[ -f "${OWNTONE_CONF}" ]]; then
+  info "  keeping existing ${OWNTONE_CONF}"
+else
+  [[ -f "${REPO_ROOT}/templates/owntone.conf.example" ]] \
+    || die "missing templates/owntone.conf.example"
+  render_template "${REPO_ROOT}/templates/owntone.conf.example" "${OWNTONE_CONF}"
+  info "  wrote ${OWNTONE_CONF}"
+  info "  Tip: example speaker exclude/offset blocks are placeholders — edit after discovery."
+fi
+
+# ---------------------------------------------------------------------------
+# [4/9] macOS helpers + wrapper scripts
+# ---------------------------------------------------------------------------
+
+step 4 "Building macOS helpers and installing wrapper scripts"
+
+(
+  cd "${REPO_ROOT}/macos"
+  make install PREFIX="${OWNTONE_PREFIX}"
+)
+
+# Soloist updater lives next to the Soloist binary (LaunchAgent path).
+install -m 755 "${REPO_ROOT}/macos/update-soloist.sh" "${SOLOIST_PREFIX}/bin/update-soloist.sh"
+
+# Render shell wrappers from templates/scripts and start-soloist.
+for example in \
+  "${REPO_ROOT}/templates/scripts/start-pulseaudio.sh.example" \
+  "${REPO_ROOT}/templates/scripts/run-owntone.sh.example" \
+  "${REPO_ROOT}/templates/scripts/blackhole-to-pipe.sh.example"
+do
+  base="$(basename "${example}" .example)"
+  dest="${OWNTONE_PREFIX}/bin/${base}"
+  render_template "${example}" "${dest}"
+  chmod 755 "${dest}"
+  info "  installed ${dest}"
+done
+
+render_template "${REPO_ROOT}/templates/start-soloist.sh.example" "${SOLOIST_PREFIX}/bin/start-soloist.sh"
+chmod 755 "${SOLOIST_PREFIX}/bin/start-soloist.sh"
+info "  installed ${SOLOIST_PREFIX}/bin/start-soloist.sh"
+
+# Pin BlackHole to Spotify's native 44.1 kHz if the device is present.
+if [[ -x "${OWNTONE_PREFIX}/bin/blackhole-rate" ]]; then
+  if "${OWNTONE_PREFIX}/bin/blackhole-rate" 44100 >/dev/null 2>&1; then
+    info "  BlackHole sample rate set to 44100 Hz"
+  else
+    info "  could not set BlackHole rate yet (device may need a reboot after cask install)"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# [5/9] SyncRoom UI
+# ---------------------------------------------------------------------------
+
+step 5 "Installing SyncRoom UI into ${UI_PREFIX}"
+
+# Copy the UI tree; preserve an existing local config.json if present.
+rsync -a --delete \
+  --exclude 'config.json' \
+  --exclude 'audio-ui.log' \
+  --exclude 'node_modules' \
+  "${REPO_ROOT}/ui/" "${UI_PREFIX}/"
+info "  UI files synced to ${UI_PREFIX}"
+info "  runtime config will be ${CONFIG_PATH} (written after speaker discovery)"
+
+# ---------------------------------------------------------------------------
+# [6/9] Human step 1 — Microphone permission
+# ---------------------------------------------------------------------------
+
+step 6 "Human step: Microphone permission for blackhole-capture"
+
+cat <<EOF
+macOS treats every CoreAudio *input* stream as a microphone, including the
+BlackHole virtual loopback. Without Microphone access, blackhole-capture
+blocks or reads silence under launchd.
+
+When the binary runs for the first time, macOS shows a one-time permission
+prompt. Click Allow. (System Settings → Privacy & Security → Microphone if
+you need to confirm later.)
+
+Starting a short blackhole-capture run now so the prompt can appear...
+EOF
+
+CAPTURE="${OWNTONE_PREFIX}/bin/blackhole-capture"
+if [[ -x "${CAPTURE}" ]]; then
+  # Best-effort: run briefly to trigger TCC. Ignore failures (no device yet).
+  "${CAPTURE}" >/dev/null 2>&1 &
+  capture_pid=$!
+  sleep 4
+  kill "${capture_pid}" >/dev/null 2>&1 || true
+  wait "${capture_pid}" >/dev/null 2>&1 || true
+else
+  info "  warning: ${CAPTURE} not found; skip TCC prompt for now"
+fi
+
+pause_enter "After clicking Allow (or if the prompt already appeared), press Enter to continue..."
+
+# ---------------------------------------------------------------------------
+# [7/9] Human step 2 — Soloist + Spotify Connect
+# ---------------------------------------------------------------------------
+
+step 7 "Human step: Soloist API key and Spotify Connect pairing"
+
+if [[ "${SKIP_SOLOIST}" -eq 1 ]]; then
+  info "  skipping Soloist (--skip-soloist)"
+elif [[ "${ARCH}" != "arm64" ]]; then
+  cat <<EOF
+  Spotify currently publishes Soloist only for Apple Silicon (arm64), not
+  Intel Macs. OwnTone, BlackHole, and the SyncRoom UI can still run here.
+  Re-run later with Soloist on an Apple Silicon Mac, or pass --skip-soloist.
+  Docs: ${SOLOIST_DOCS_URL}
+EOF
+  SKIP_SOLOIST=1
+else
+  SOLOIST_BIN="${SOLOIST_PREFIX}/bin/soloist"
+  SOLOIST_ARCHIVE="soloist_release_osx_arm64.tar.gz"
+  SOLOIST_URL="${SOLOIST_CDN_BASE}/${SOLOIST_ARCHIVE}"
+
+  if [[ -x "${SOLOIST_BIN}" ]]; then
+    info "  Soloist already present: $("${SOLOIST_BIN}" --version 2>/dev/null || echo "${SOLOIST_BIN}")"
+  else
+    info "  downloading Soloist from Spotify CDN"
+    TMP_SOLOIST="$(mktemp -d "${BUILD_DIR}/soloist.XXXXXX")"
+    if curl -fsSL --retry 3 -o "${TMP_SOLOIST}/${SOLOIST_ARCHIVE}" "${SOLOIST_URL}"; then
+      tar -xzf "${TMP_SOLOIST}/${SOLOIST_ARCHIVE}" -C "${TMP_SOLOIST}"
+      [[ -f "${TMP_SOLOIST}/soloist" ]] || die "Soloist tarball had no soloist binary"
+      chmod 755 "${TMP_SOLOIST}/soloist"
+      xattr -d com.apple.quarantine "${TMP_SOLOIST}/soloist" 2>/dev/null || true
+      mv -f "${TMP_SOLOIST}/soloist" "${SOLOIST_BIN}"
+      [[ -f "${TMP_SOLOIST}/CHANGELOG.md" ]] && cp "${TMP_SOLOIST}/CHANGELOG.md" "${SOLOIST_PREFIX}/CHANGELOG.md"
+      info "  installed ${SOLOIST_BIN}"
+    else
+      cat <<EOF
+  Could not download ${SOLOIST_URL}
+  Download Soloist from Spotify's portal, place the binary at:
+    ${SOLOIST_BIN}
+  Docs: ${SOLOIST_DOCS_URL}
+EOF
+      open "${SOLOIST_DOCS_URL}" 2>/dev/null || true
+      pause_enter "Press Enter once ${SOLOIST_BIN} exists..."
+      [[ -x "${SOLOIST_BIN}" ]] || die "Soloist binary still missing at ${SOLOIST_BIN}"
+    fi
+    rm -rf "${TMP_SOLOIST}"
+  fi
+
+  cat <<EOF
+Soloist needs a Spotify Soloist API key (one-time). Opening the Spotify
+developer dashboard in your browser. Create or copy a Soloist-capable key,
+then return here — setup-api-key will prompt for it.
+EOF
+  open "${SOLOIST_PORTAL_URL}" 2>/dev/null || info "  open ${SOLOIST_PORTAL_URL} in a browser"
+
+  pause_enter "Press Enter to run: soloist setup-api-key ..."
+
+  "${SOLOIST_BIN}" setup-api-key --data-dir "${SOLOIST_PREFIX}/data"
+
+  cat <<EOF
+Next: pair Spotify Connect. Soloist will advertise itself as "SyncRoom".
+On your phone or Mac, open Spotify → Connect (device picker) → tap SyncRoom.
+EOF
+  pause_enter "Press Enter to start pairing (soloist --pair)..."
+
+  # Foreground pair; user completes in Spotify, then Ctrl-C or the command exits.
+  set +e
+  "${SOLOIST_BIN}" -n "SyncRoom" --data-dir "${SOLOIST_PREFIX}/data" --pair
+  pair_status=$?
+  set -e
+  if [[ "${pair_status}" -ne 0 ]]; then
+    info "  soloist --pair exited with status ${pair_status} (continuing; you can re-pair later)"
+  else
+    info "  Soloist pairing finished"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# [8/9] LaunchAgents
+# ---------------------------------------------------------------------------
+
+step 8 "Installing and loading LaunchAgents"
+
+BREW_BIN="$(brew --prefix)/bin"
+# PATH used inside plists: both Apple Silicon and Intel Homebrew prefixes.
+PLIST_PATH="${BREW_BIN}:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+render_launch_agent() {
+  local name="$1"
+  local example="$2"
+  local dest
+  dest="$(launch_agent_path "${name}")"
+  render_template "${example}" "${dest}"
+
+  # Rewrite agents that need env vars the stock templates do not carry.
+  if [[ "${name}" == "audio-ui" ]]; then
+    cat >"${dest}" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$(launch_agent_label audio-ui)</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>${NODE_BIN}</string>
+		<string>${UI_PREFIX}/server.mjs</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>${UI_PREFIX}</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>${PLIST_PATH}</string>
+		<key>PORT</key>
+		<string>8080</string>
+		<key>HOST</key>
+		<string>0.0.0.0</string>
+		<key>CONFIG_PATH</key>
+		<string>${CONFIG_PATH}</string>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>${UI_PREFIX}/audio-ui.log</string>
+	<key>StandardErrorPath</key>
+	<string>${UI_PREFIX}/audio-ui.log</string>
+</dict>
+</plist>
+EOF
+  elif [[ "${name}" == "soloist-updater" ]]; then
+    cat >"${dest}" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$(launch_agent_label soloist-updater)</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>${SOLOIST_PREFIX}/bin/update-soloist.sh</string>
+	</array>
+	<key>StartCalendarInterval</key>
+	<dict>
+		<key>Weekday</key>
+		<integer>1</integer>
+		<key>Hour</key>
+		<integer>4</integer>
+		<key>Minute</key>
+		<integer>0</integer>
+	</dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>SOLOIST_HOME</key>
+		<string>${SOLOIST_PREFIX}</string>
+		<key>SOLOIST_LABEL</key>
+		<string>$(launch_agent_label soloist)</string>
+		<key>PATH</key>
+		<string>${PLIST_PATH}</string>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>${SOLOIST_PREFIX}/log/update-soloist.launchd.log</string>
+	<key>StandardErrorPath</key>
+	<string>${SOLOIST_PREFIX}/log/update-soloist.launchd.log</string>
+</dict>
+</plist>
+EOF
+  fi
+  info "  wrote ${dest}"
+}
+
+render_launch_agent pulseaudio "${REPO_ROOT}/templates/launchd/pulseaudio.plist.example"
+render_launch_agent owntone "${REPO_ROOT}/templates/launchd/owntone.plist.example"
+render_launch_agent blackhole-bridge "${REPO_ROOT}/templates/launchd/blackhole-bridge.plist.example"
+render_launch_agent soloist "${REPO_ROOT}/templates/launchd/soloist.plist.example"
+render_launch_agent soloist-updater "${REPO_ROOT}/templates/launchd/soloist-updater.plist.example"
+render_launch_agent audio-ui "${REPO_ROOT}/templates/launchd/audio-ui.plist.example"
+
+# Load in dependency order. Soloist only if we did not skip it and the binary exists.
+bootstrap_agent pulseaudio
+bootstrap_agent owntone
+bootstrap_agent blackhole-bridge
+if [[ "${SKIP_SOLOIST}" -eq 0 && -x "${SOLOIST_PREFIX}/bin/soloist" ]]; then
+  bootstrap_agent soloist
+  bootstrap_agent soloist-updater
+else
+  info "  skipping soloist / soloist-updater LaunchAgents (Soloist not installed)"
+fi
+bootstrap_agent audio-ui
+
+# ---------------------------------------------------------------------------
+# [9/9] Discover speakers + finish
+# ---------------------------------------------------------------------------
+
+step 9 "Waiting for OwnTone and writing syncroom-config.json"
+
+info "  waiting for http://127.0.0.1:3689/api/outputs ..."
+OWNTONE_READY=0
+for _ in $(seq 1 60); do
+  if curl -fsS --max-time 2 "http://127.0.0.1:3689/api/outputs" >/dev/null 2>&1; then
+    OWNTONE_READY=1
+    break
+  fi
+  sleep 1
+done
+
+if [[ "${OWNTONE_READY}" -ne 1 ]]; then
+  info "  OwnTone API did not become ready in time."
+  info "  Check: ${OWNTONE_PREFIX}/var/log/owntone.launchd.log"
+  info "  You can re-run discovery later; writing a minimal config for now."
+fi
+
+WRITE_CONFIG=1
+if [[ -f "${CONFIG_PATH}" ]]; then
+  if ask_confirm "${CONFIG_PATH} already exists. Overwrite with auto-discovered speakers?"; then
+    WRITE_CONFIG=1
+  else
+    WRITE_CONFIG=0
+    info "  keeping existing ${CONFIG_PATH}"
+  fi
+fi
+
+if [[ "${WRITE_CONFIG}" -eq 1 ]]; then
+  OUTPUTS_JSON='{"outputs":[]}'
+  if [[ "${OWNTONE_READY}" -eq 1 ]]; then
+    OUTPUTS_JSON="$(curl -fsS --max-time 5 "http://127.0.0.1:3689/api/outputs")"
+  fi
+
+  CONFIG_PATH="${CONFIG_PATH}" \
+  OWNTONE_PREFIX="${OWNTONE_PREFIX}" \
+  USER_NAME="${USER}" \
+  OUTPUTS_JSON="${OUTPUTS_JSON}" \
+  "${NODE_BIN}" <<'NODE'
+const fs = require("fs");
+const path = process.env.CONFIG_PATH;
+const user = process.env.USER_NAME;
+const owntonePrefix = process.env.OWNTONE_PREFIX;
+let data;
+try {
+  data = JSON.parse(process.env.OUTPUTS_JSON || '{"outputs":[]}');
+} catch (err) {
+  data = { outputs: [] };
+}
+const wanted = new Set(["AirPlay", "Chromecast", "Pulseaudio"]);
+const outputs = (data.outputs || []).filter((o) => wanted.has(o.type));
+const names = outputs.map((o) => o.name);
+const airplay = outputs.find((o) => o.type === "AirPlay");
+const config = {
+  port: 8080,
+  host: "0.0.0.0",
+  owntone_url: "http://127.0.0.1:3689",
+  soloist_ws_url: "ws://127.0.0.1:8081",
+  airplay_probe_host: "",
+  airplay_probe_port: 7000,
+  airplay_probe_label: airplay ? airplay.name : "AirPlay receiver",
+  owntone_launchd_label: "com." + user + ".owntone",
+  connect_device_name: "SyncRoom",
+  auto_pause_idle_sec: 20,
+  owntone_log_path: pathJoin(owntonePrefix, "var/log/owntone.log"),
+  presets: {
+    "whole-home": {
+      label: "Whole Home",
+      outputs: names.length ? names : [],
+    },
+  },
+};
+function pathJoin(a, b) {
+  return String(a).replace(/\/+$/, "") + "/" + String(b).replace(/^\/+/, "");
+}
+fs.writeFileSync(path, JSON.stringify(config, null, 2) + "\n");
+console.log("  discovered " + names.length + " output(s): " + (names.join(", ") || "(none yet)"));
+console.log("  wrote " + path);
+NODE
+
+  # Reload UI so it picks up the new config.
+  if launchctl print "gui/$(id -u)/$(launch_agent_label audio-ui)" >/dev/null 2>&1; then
+    launchctl kickstart -k "gui/$(id -u)/$(launch_agent_label audio-ui)" >/dev/null 2>&1 || true
+  fi
+fi
+
+LAN_IP="$(ipconfig getifaddr en0 2>/dev/null || true)"
+if [[ -z "${LAN_IP}" ]]; then
+  LAN_IP="$(ipconfig getifaddr en1 2>/dev/null || true)"
+fi
+
+echo
+echo "========================================"
+echo " SyncRoom install complete"
+echo "========================================"
+echo "  Local UI:   http://localhost:8080"
+if [[ -n "${LAN_IP}" ]]; then
+  echo "  LAN UI:     http://${LAN_IP}:8080"
+else
+  echo "  LAN UI:     http://<this-mac-lan-ip>:8080"
+fi
+echo "  Config:     ${CONFIG_PATH}"
+echo "  OwnTone:    ${OWNTONE_PREFIX}"
+echo "  Soloist:    ${SOLOIST_PREFIX}"
+echo
+echo "Optional: tune speaker offsets with the click-sync tools:"
+echo "  python3 ${REPO_ROOT}/calibration/generate-click-sync.py"
+echo "  python3 ${REPO_ROOT}/calibration/measure-sync.py <recording> --trace"
+echo
+echo "Unload later with:  ${REPO_ROOT}/uninstall.sh"
+echo
