@@ -10,6 +10,9 @@
   "connect_device_name": "SyncRoom",
   "auto_pause_idle_sec": 20,
   "owntone_log_path": "",
+  "audio_home": "",
+  "karaoke_python": "",
+  "karaoke_models_dir": "",
   "presets": {
     "whole-flat": {
       "label": "Whole Flat",

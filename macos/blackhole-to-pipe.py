@@ -20,10 +20,17 @@ So this gate:
     passages pass through untouched;
   - closes the pipe after HOLD_S seconds of continuous silence. OwnTone then
     suspends the pipe item (state "pause"); new data resumes it.
+
+Optional Karaoke mode (Off by default): when enabled via the SyncRoom control
+file, PCM is routed through an on-demand karaoke_worker.py subprocess using the
+configured karaoke_python interpreter. When Karaoke is Off the bridge is pure
+passthrough — no worker process, no ONNX import, no extra latency.
 """
 import array
 import errno
+import json
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -37,12 +44,34 @@ CAPTURE = os.environ.get("BLACKHOLE_CAPTURE", os.path.join(BIN, "blackhole-captu
 SET_RATE = os.environ.get("BLACKHOLE_RATE", os.path.join(BIN, "blackhole-rate"))
 FFMPEG = os.environ.get("FFMPEG") or shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
 PIPE = os.environ.get("OWNTONE_PIPE", os.path.join(AUDIO_HOME, "owntone", "media", "spotify.pipe"))
+RUN_DIR = os.environ.get("KARAOKE_RUN_DIR", os.path.join(AUDIO_HOME, "owntone", "var", "run"))
+CONTROL_PATH = os.environ.get("KARAOKE_CONTROL", os.path.join(RUN_DIR, "karaoke-control.json"))
+STATUS_PATH = os.environ.get("KARAOKE_STATUS", os.path.join(RUN_DIR, "karaoke-status.json"))
+KARAOKE_PYTHON = os.environ.get(
+    "KARAOKE_PYTHON",
+    os.path.join(AUDIO_HOME, "karaoke-venv", "bin", "python3"),
+)
+KARAOKE_WORKER = os.environ.get(
+    "KARAOKE_WORKER",
+    os.path.join(BIN, "karaoke_worker.py"),
+)
+KARAOKE_MODELS = os.environ.get(
+    "KARAOKE_MODELS_DIR",
+    os.path.join(AUDIO_HOME, "karaoke-venv", "models"),
+)
+# Worker module lives next to karaoke_worker.py (karaoke_dsp.py).
+KARAOKE_MODULE_DIR = os.environ.get(
+    "KARAOKE_MODULE_DIR",
+    os.path.dirname(KARAOKE_WORKER) if KARAOKE_WORKER else BIN,
+)
+
 RATE, CH, WIDTH = 44100, 2, 2
 CHUNK_S = 0.1
 CHUNK = int(RATE * CHUNK_S) * CH * WIDTH
 THRESHOLD = int(os.environ.get("BRIDGE_THRESHOLD", "8"))      # peak abs sample, of 32767
 HOLD_S = float(os.environ.get("BRIDGE_HOLD_S", "20"))          # silence before closing pipe
 PREROLL_CHUNKS = int(0.5 / CHUNK_S)                             # audio kept before onset
+CONTROL_POLL_S = 0.25
 
 
 def log(msg):
@@ -55,6 +84,44 @@ def peak(buf):
     if sys.byteorder != "little":
         a.byteswap()
     return max(max(a), -min(a)) if a else 0
+
+
+def write_json(path, payload):
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+            f.write("\n")
+        os.replace(tmp, path)
+    except OSError as e:
+        log(f"karaoke status write failed: {e}")
+
+
+def read_control():
+    try:
+        with open(CONTROL_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+
+
+def default_status(**extra):
+    payload = {
+        "status": "off",
+        "enabled": False,
+        "mode": "umx",
+        "vocal_level": 100,
+        "latency_ms": None,
+        "latency_label": None,
+        "provider": None,
+        "worker_pid": None,
+        "error": None,
+        "updated_at": time.time(),
+    }
+    payload.update(extra)
+    return payload
 
 
 class PipeWriter:
@@ -94,6 +161,281 @@ class PipeWriter:
             self.fd = None
 
 
+class KaraokeBridge:
+    """Spawns karaoke_worker only while enabled; otherwise zero-cost passthrough."""
+
+    def __init__(self):
+        self.proc = None
+        self.mode = None
+        self.enabled = False
+        self._out_buf = bytearray()
+        self._primed = False  # True once worker has emitted audio
+        self._last_control_check = 0.0
+        self._last_ctrl_mtime = None
+        self._unavailable_logged = False
+
+    def available(self):
+        py = os.path.expanduser(KARAOKE_PYTHON)
+        worker = os.path.expanduser(KARAOKE_WORKER)
+        return os.path.isfile(py) and os.access(py, os.X_OK) and os.path.isfile(worker)
+
+    def poll_control(self):
+        now = time.time()
+        if now - self._last_control_check < CONTROL_POLL_S:
+            return
+        self._last_control_check = now
+        try:
+            mtime = os.path.getmtime(CONTROL_PATH)
+        except OSError:
+            mtime = None
+        if mtime is not None and mtime == self._last_ctrl_mtime and self.proc is not None:
+            # Still re-check enabled flag lightly via cached path when worker alive
+            # so vocal_level-only edits do not respawn; worker reads those itself.
+            pass
+        self._last_ctrl_mtime = mtime
+
+        ctrl = read_control()
+        want_enabled = bool(ctrl.get("enabled"))
+        want_mode = ctrl.get("mode") if ctrl.get("mode") in ("umx", "mdx_kara") else "umx"
+        vocal_level = ctrl.get("vocal_level", 100)
+
+        if not want_enabled:
+            if self.enabled or self.proc is not None:
+                self.stop("off")
+            else:
+                # Keep status fresh while idle.
+                write_json(
+                    STATUS_PATH,
+                    default_status(
+                        status="off",
+                        enabled=False,
+                        mode=want_mode,
+                        vocal_level=vocal_level,
+                    ),
+                )
+            return
+
+        if not self.available():
+            if not self._unavailable_logged:
+                log(
+                    "karaoke enabled but runtime unavailable "
+                    f"(python={KARAOKE_PYTHON}, worker={KARAOKE_WORKER})"
+                )
+                self._unavailable_logged = True
+            write_json(
+                STATUS_PATH,
+                default_status(
+                    status="unavailable",
+                    enabled=True,
+                    mode=want_mode,
+                    vocal_level=vocal_level,
+                    error="Karaoke runtime not configured (venv/models missing)",
+                ),
+            )
+            self.stop(keep_status=True)
+            return
+
+        self._unavailable_logged = False
+        if self.proc is not None and self.proc.poll() is not None:
+            rc = self.proc.returncode
+            log(f"karaoke worker exited (rc={rc})")
+            self.proc = None
+            self.enabled = False
+            self.mode = None
+
+        if self.proc is None or want_mode != self.mode:
+            self.start(want_mode, vocal_level)
+
+    def start(self, mode, vocal_level=100):
+        self.stop(keep_status=True)
+        py = os.path.expanduser(KARAOKE_PYTHON)
+        worker = os.path.expanduser(KARAOKE_WORKER)
+        models = os.path.expanduser(KARAOKE_MODELS)
+        module_dir = os.path.expanduser(KARAOKE_MODULE_DIR)
+        env = os.environ.copy()
+        env["PYTHONPATH"] = module_dir + os.pathsep + env.get("PYTHONPATH", "")
+        env["KARAOKE_CONTROL"] = CONTROL_PATH
+        env["KARAOKE_STATUS"] = STATUS_PATH
+        env["KARAOKE_MODELS_DIR"] = models
+        # Ensure control file reflects enabled before worker starts.
+        write_json(
+            CONTROL_PATH,
+            {
+                "enabled": True,
+                "mode": mode,
+                "vocal_level": vocal_level,
+                "updated_at": time.time(),
+            },
+        )
+        write_json(
+            STATUS_PATH,
+            default_status(
+                status="loading",
+                enabled=True,
+                mode=mode,
+                vocal_level=vocal_level,
+                latency_ms=2500 if mode == "umx" else 6300,
+                latency_label="~2.5s latency" if mode == "umx" else "~6.3s latency",
+            ),
+        )
+        cmd = [
+            py,
+            worker,
+            "--mode",
+            mode,
+            "--models-dir",
+            models,
+            "--control",
+            CONTROL_PATH,
+            "--status",
+            STATUS_PATH,
+        ]
+        log(f"starting karaoke worker: mode={mode} py={py}")
+        try:
+            self.proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                bufsize=0,
+            )
+        except OSError as e:
+            log(f"failed to spawn karaoke worker: {e}")
+            write_json(
+                STATUS_PATH,
+                default_status(
+                    status="error",
+                    enabled=True,
+                    mode=mode,
+                    vocal_level=vocal_level,
+                    error=str(e),
+                ),
+            )
+            self.proc = None
+            self.enabled = False
+            self.mode = None
+            return
+        # Drain worker stderr so the pipe cannot fill and block.
+        self._stderr_buf = bytearray()
+
+        def _drain_stderr():
+            try:
+                while self.proc and self.proc.stderr:
+                    line = self.proc.stderr.readline()
+                    if not line:
+                        break
+                    msg = line.decode("utf-8", "replace").rstrip()
+                    if msg:
+                        log(msg)
+            except Exception:
+                pass
+
+        import threading
+
+        t = threading.Thread(target=_drain_stderr, name="karaoke-stderr", daemon=True)
+        t.start()
+        self.enabled = True
+        self.mode = mode
+        self._out_buf.clear()
+        self._primed = False
+
+    def stop(self, reason="off", keep_status=False):
+        proc = self.proc
+        self.proc = None
+        self.enabled = False
+        self.mode = None
+        self._out_buf.clear()
+        self._primed = False
+        if proc is None:
+            if not keep_status:
+                write_json(STATUS_PATH, default_status(status="off"))
+            return
+        log(f"stopping karaoke worker (reason={reason})")
+        try:
+            if proc.stdin:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+        except Exception as e:
+            log(f"karaoke stop error: {e}")
+        if not keep_status:
+            write_json(STATUS_PATH, default_status(status="off"))
+
+    def _read_available(self):
+        if not self.proc or not self.proc.stdout:
+            return
+        fd = self.proc.stdout.fileno()
+        while True:
+            try:
+                ready, _, _ = select.select([fd], [], [], 0)
+            except (ValueError, OSError):
+                break
+            if not ready:
+                break
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            self._out_buf.extend(chunk)
+
+    def process(self, buf):
+        """Return a list of CHUNK-sized PCM buffers to feed the gate.
+
+        While the worker is warming up (loading model / filling first OLA
+        chunk), passthrough keeps OwnTone's pipe fed so it does not wedge.
+        Once the worker emits audio we switch to its output exclusively.
+        """
+        self.poll_control()
+        if not self.enabled or self.proc is None or self.proc.stdin is None:
+            return [buf]
+
+        try:
+            self.proc.stdin.write(buf)
+            self.proc.stdin.flush()
+        except BrokenPipeError:
+            log("karaoke worker stdin closed")
+            self.stop("broken-pipe")
+            return [buf]
+        except OSError as e:
+            log(f"karaoke stdin write failed: {e}")
+            self.stop("write-error")
+            return [buf]
+
+        # Allow the worker a brief moment to produce (model is chunked; often empty).
+        self._read_available()
+        if not self._out_buf and self.proc.poll() is None:
+            try:
+                fd = self.proc.stdout.fileno()
+                select.select([fd], [], [], 0.01)
+            except (ValueError, OSError):
+                pass
+            self._read_available()
+
+        out = []
+        while len(self._out_buf) >= CHUNK:
+            out.append(bytes(self._out_buf[:CHUNK]))
+            del self._out_buf[:CHUNK]
+        if out:
+            if not self._primed:
+                log("karaoke worker producing audio; leaving passthrough")
+                self._primed = True
+            return out
+        # Warmup: keep the pipe alive with live passthrough until first output.
+        if not self._primed:
+            return [buf]
+        return []
+
+
 def ensure_rate():
     """Keep BlackHole 2ch at 44100 Hz so capture -> pipe needs no resampling."""
     try:
@@ -110,6 +452,19 @@ def main():
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
     ensure_rate()
+    # Seed status so the UI sees a clean Off state even before any control write.
+    write_json(STATUS_PATH, default_status(status="off"))
+    if not os.path.isfile(CONTROL_PATH):
+        write_json(
+            CONTROL_PATH,
+            {
+                "enabled": False,
+                "mode": "umx",
+                "vocal_level": 100,
+                "updated_at": time.time(),
+            },
+        )
+
     cap = subprocess.Popen([CAPTURE], stdout=subprocess.PIPE)
     conv_cmd = [FFMPEG, "-hide_banner", "-nostdin", "-loglevel", "warning",
                 "-f", "f32le", "-ar", str(RATE), "-ac", "2", "-i", "-",
@@ -117,6 +472,7 @@ def main():
     conv = subprocess.Popen(conv_cmd, stdin=cap.stdout, stdout=subprocess.PIPE)
     cap.stdout.close()
     log(f"starting capture: {CAPTURE} | ffmpeg f32le 44.1k -> s16le 44.1k (threshold={THRESHOLD}, hold={HOLD_S}s)")
+    karaoke = KaraokeBridge()
     w = PipeWriter()
     preroll = []
     silent_s = 0.0
@@ -127,31 +483,34 @@ def main():
             if not buf:
                 log(f"capture ended (capture rc={cap.poll()}, ffmpeg rc={conv.poll()})")
                 return 1
-            loud = peak(buf) > THRESHOLD
-            if not w.is_open:
-                preroll.append(buf)
-                del preroll[:-PREROLL_CHUNKS]
-                if loud:
-                    if w.open():
-                        log("sound detected: opened pipe")
-                        pending_open_logged = False
-                        for b in preroll:
-                            if not w.write(b):
-                                break
-                        preroll.clear()
-                        silent_s = 0.0
-                    elif not pending_open_logged:
-                        log("sound detected but pipe has no reader yet; will retry")
-                        pending_open_logged = True
-                continue
-            if not w.write(buf):
-                continue
-            silent_s = 0.0 if loud else silent_s + len(buf) / (RATE * CH * WIDTH)
-            if silent_s >= HOLD_S:
-                w.close()
-                log(f"{HOLD_S:.0f}s of silence: closed pipe")
-                silent_s = 0.0
+            chunks = karaoke.process(buf)
+            for out in chunks:
+                loud = peak(out) > THRESHOLD
+                if not w.is_open:
+                    preroll.append(out)
+                    del preroll[:-PREROLL_CHUNKS]
+                    if loud:
+                        if w.open():
+                            log("sound detected: opened pipe")
+                            pending_open_logged = False
+                            for b in preroll:
+                                if not w.write(b):
+                                    break
+                            preroll.clear()
+                            silent_s = 0.0
+                        elif not pending_open_logged:
+                            log("sound detected but pipe has no reader yet; will retry")
+                            pending_open_logged = True
+                    continue
+                if not w.write(out):
+                    continue
+                silent_s = 0.0 if loud else silent_s + len(out) / (RATE * CH * WIDTH)
+                if silent_s >= HOLD_S:
+                    w.close()
+                    log(f"{HOLD_S:.0f}s of silence: closed pipe")
+                    silent_s = 0.0
     finally:
+        karaoke.stop("shutdown")
         w.close()
         for p in (cap, conv):
             p.terminate()

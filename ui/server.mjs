@@ -6,6 +6,7 @@ import { createOwntoneClient } from "./lib/owntone.mjs";
 import { createSoloistClient, extractArtwork, pickSoloistCover } from "./lib/soloist.mjs";
 import { buildUnifiedState as buildUnifiedStateFrom } from "./lib/unified-state.mjs";
 import { createHttpServer } from "./lib/http-api.mjs";
+import { createKaraokeController } from "./lib/karaoke.mjs";
 import {
   isLocalNetworkPrivacyError,
   probeAirPlayViaNc,
@@ -108,6 +109,16 @@ function notePlayerStateTransition(nextState) {
   }
 }
 
+const karaoke = createKaraokeController({
+  config: {
+    karaoke_python: config.KARAOKE_PYTHON,
+    karaoke_models_dir: config.KARAOKE_MODELS_DIR,
+    audio_home: config.AUDIO_HOME,
+  },
+  log,
+  onChange: () => broadcastState(),
+});
+
 function buildUnifiedState() {
   return buildUnifiedStateFrom({
     state,
@@ -116,6 +127,7 @@ function buildUnifiedState() {
     currentQueueItem: () => owntone.currentQueueItem(),
     isPipeItem: (item) => owntone.isPipeItem(item),
     syncHealthPayload: () => owntone.syncHealthPayload(),
+    karaokeSnapshot: karaoke.snapshot(),
   });
 }
 
@@ -167,6 +179,7 @@ const server = createHttpServer({
   buildUnifiedState,
   owntone,
   soloist,
+  karaoke,
   config,
 });
 
@@ -187,6 +200,25 @@ async function main() {
   setInterval(() => owntone.refreshOwnTone(false), 5000);
   setInterval(() => owntone.checkBlackHoleSampleRate(), 60000);
   setInterval(owntone.pollOwntoneLog, 2000);
+  // Karaoke status is written by the bridge/worker; poll so SSE clients see
+  // loading -> active / error without requiring another UI action.
+  let lastKaraokeFingerprint = "";
+  setInterval(() => {
+    const snap = karaoke.snapshot();
+    const fp = [
+      snap.enabled,
+      snap.status,
+      snap.vocal_level,
+      snap.mode,
+      snap.latency_ms,
+      snap.error || "",
+      snap.available,
+    ].join("|");
+    if (fp !== lastKaraokeFingerprint) {
+      lastKaraokeFingerprint = fp;
+      broadcastState();
+    }
+  }, 1000);
   if (AUTO_PAUSE_IDLE_SEC > 0) {
     setInterval(owntone.tickIdleController, 1000);
     log("[IdlePause] Auto-pause when Spotify idle for", AUTO_PAUSE_IDLE_SEC, "s");

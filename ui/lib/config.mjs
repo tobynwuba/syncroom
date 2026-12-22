@@ -60,6 +60,11 @@ export function loadConfig(uiDir) {
     "living-room-speakers": { label: "Living Room Speakers Only", outputs: ["Living Room Speakers"] },
   };
 
+  // Optional Karaoke runtime (venv + ONNX models). Empty values use ~/audio defaults.
+  const KARAOKE_PYTHON = String(setting("KARAOKE_PYTHON", "karaoke_python", ""));
+  const KARAOKE_MODELS_DIR = String(setting("KARAOKE_MODELS_DIR", "karaoke_models_dir", ""));
+  const AUDIO_HOME = String(setting("AUDIO_HOME", "audio_home", ""));
+
   return {
     CONFIG_PATH,
     fileConfig,
@@ -77,5 +82,8 @@ export function loadConfig(uiDir) {
     AUTO_PAUSE_IDLE_SEC,
     OWNTONE_LOG_PATH,
     PRESET_CONFIG,
+    KARAOKE_PYTHON,
+    KARAOKE_MODELS_DIR,
+    AUDIO_HOME,
   };
 }

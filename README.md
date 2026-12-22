@@ -16,7 +16,8 @@ I built this for my own flat: KEF LSX II speakers over AirPlay 2, a Google Home 
  BlackHole 2ch virtual loopback, locked to 44.1 kHz
         |  blackhole-capture (CoreAudio HAL input, float32)
         v
- blackhole-to-pipe.py: ffmpeg float32 -> s16le 44.1 kHz stereo, plus a silence gate
+ blackhole-to-pipe.py: ffmpeg float32 -> s16le 44.1 kHz stereo, silence gate,
+        |                 optional on-demand Karaoke worker (Off by default)
         |  named pipe spotify.pipe
         v
  OwnTone 29.4 (pipe input, multi-protocol sync clock)
@@ -32,7 +33,8 @@ I built this for my own flat: KEF LSX II speakers over AirPlay 2, a Google Home 
 - **Spotify Soloist** is Spotify's official headless Spotify Connect client. It appears in the Spotify app as a Connect device and writes the audio to BlackHole.
 - **BlackHole 2ch** is a virtual CoreAudio loopback device. It is pinned to 44.1 kHz so Spotify's native 44.1 kHz stream is never resampled on the way to OwnTone.
 - **blackhole-capture** reads BlackHole through a CoreAudio HAL input AudioUnit. ffmpeg's avfoundation input worked from a shell but failed or hung when started by launchd, which is why this helper exists.
-- **blackhole-to-pipe.py** converts the capture to OwnTone's pipe format and gates the pipe: OwnTone's pipe_autostart starts playback on any data, even silence, so the bridge keeps the pipe closed until sound arrives, keeps it open across gaps between tracks, and closes it after 20 s of silence.
+- **blackhole-to-pipe.py** converts the capture to OwnTone's pipe format and gates the pipe: OwnTone's pipe_autostart starts playback on any data, even silence, so the bridge keeps the pipe closed until sound arrives, keeps it open across gaps between tracks, and closes it after 20 s of silence. When Karaoke is Off it is pure passthrough (no ML process). When Karaoke is On it spawns `karaoke_worker.py` in the configured venv only for that session.
+- **Karaoke mode** (optional) removes or blends vocals in real time on the Spotify/BlackHole path. Fast mode uses Open-Unmix UMX-HQ on CPU (~2.5 s latency); Studio mode uses UVR MDX-NET Kara on CoreML with CPU fallback (~6.3 s latency). A Vocals slider (0–100%) blends instrumental with vocals without reloading the model. Hosts without the karaoke venv/models keep working normally; the UI shows Unavailable.
 - **OwnTone** reads the pipe and sends the same audio to every selected output, using per-output offset_ms to line them up.
 - **PulseAudio** drives the local aux output, because OwnTone's local output on macOS goes through PulseAudio.
 - **SyncRoom** (ui/) is a zero-dependency Node.js server and PWA: Now Playing with artwork, room presets, per-speaker toggles and volume, a live signal path with each speaker's offset, and daemon health checks. It also watches OwnTone's log for PulseAudio underruns, auto-pauses the OwnTone pipe session when Spotify Connect is idle, and offers a one-tap Resync to re-lock the multi-room clock.
@@ -78,7 +80,8 @@ Useful flags: `--prefix <dir>` (default `$HOME/audio`), `--skip-owntone-build`, 
   owntone/               OwnTone prefix (bin, etc, media, sbin, var), helpers in bin/
   soloist/               Soloist binary, data, cache, logs
   ui/                    SyncRoom server and PWA
-  syncroom-config.json   UI config (auto-filled presets from discovered outputs)
+  karaoke-venv/          Optional: onnxruntime venv + models/ for Karaoke mode
+  syncroom-config.json   UI config (speakers, optional karaoke_python paths)
 ~~~
 
 ### Manual install (optional)
@@ -87,7 +90,7 @@ If you prefer to wire each piece yourself, or to customise paths before the firs
 
 1. **Install BlackHole 2ch** and set it to 44.1 kHz: `blackhole-rate 44100`.
 2. **Build OwnTone 29.4** into `~/audio/owntone`, applying the patch in `patches/` first (see below). OwnTone needs `--enable-chromecast --with-pulseaudio` and [libinotify-kqueue](https://github.com/libinotify-kqueue/libinotify-kqueue).
-3. **Build the helpers**: `cd macos && make install` puts `blackhole-capture`, `coreaudio-id`, `blackhole-rate` and `blackhole-to-pipe.py` in `~/audio/owntone/bin`.
+3. **Build the helpers**: `cd macos && make install` puts `blackhole-capture`, `coreaudio-id`, `blackhole-rate`, `blackhole-to-pipe.py`, `karaoke_worker.py` and `karaoke_dsp.py` in `~/audio/owntone/bin`.
 4. **Create the pipe**: `mkfifo ~/audio/owntone/media/spotify.pipe`.
 5. **Install Soloist** into `~/audio/soloist/bin` from Spotify's official download, following Spotify's instructions for the API key.
 6. **Copy the templates**, replacing `YOUR_USER` with your macOS user name:
@@ -181,11 +184,22 @@ uninstall.sh    Matching uninstaller (bootout LaunchAgents; optional prefix dele
 ui/             SyncRoom server entrypoint (server.mjs), lib/ modules, PWA assets,
                 config.example.json, and tests/
 macos/          blackhole-capture, coreaudio-id, blackhole-rate, blackhole-to-pipe.py,
-                update-soloist.sh, Makefile (`make` / `make install`)
+                karaoke_worker.py, karaoke_dsp.py, update-soloist.sh, Makefile
 calibration/    generate-click-sync.py, measure-sync.py
 patches/        OwnTone 29.4 pulse.c NULL-stream flush fix
 templates/      owntone.conf, scripts/ (Soloist + helpers), LaunchAgent plists
 ~~~
+
+## Karaoke (optional)
+
+Karaoke is Off by default and costs nothing until you turn it on. To enable it on a Mac:
+
+1. Create a venv (example): `python3 -m venv ~/audio/karaoke-venv && ~/audio/karaoke-venv/bin/pip install onnxruntime numpy scipy`
+2. Place models under `~/audio/karaoke-venv/models/` — `umx/model.onnx` (Fast) and/or `UVR_MDXNET_KARA.onnx` (Studio).
+3. Optionally set `karaoke_python` / `karaoke_models_dir` in `~/audio/syncroom-config.json` if you use non-default paths.
+4. In the SyncRoom PWA, open the Karaoke chip on Now Playing: toggle On, set Vocals 0–100%, pick Fast or Studio.
+
+The UI exposes `GET` / `POST /api/karaoke` and includes a `karaoke` object in `/api/state` and SSE `/api/events`. Without the venv/models, SyncRoom keeps working; Karaoke shows as Unavailable.
 
 ## Tests
 
@@ -195,7 +209,7 @@ From the repo root (no npm dependencies):
 npm test
 ~~~
 
-That runs `ui/tests/test-airplay-probe.mjs`, `ui/tests/test-artwork.mjs`, and `ui/tests/test-sync-health.mjs`.
+That runs the Node tests under `ui/tests/` (including Karaoke API/state wiring) and the Python DSP unit tests in `macos/test_karaoke_dsp.py` (stdlib-only; skips gracefully if needed).
 
 ## Credits
 

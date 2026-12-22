@@ -37,6 +37,8 @@ install: all
 	mkdir -p $(PREFIX)/bin
 	install -m 755 $(HELPERS) $(PREFIX)/bin/
 	install -m 755 blackhole-to-pipe.py $(PREFIX)/bin/
+	install -m 755 karaoke_worker.py $(PREFIX)/bin/
+	install -m 644 karaoke_dsp.py $(PREFIX)/bin/
 
 clean:
 	rm -rf $(BUILD)

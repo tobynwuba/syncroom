@@ -42,6 +42,7 @@ export function buildUnifiedState({
   currentQueueItem,
   isPipeItem,
   syncHealthPayload,
+  karaokeSnapshot = null,
 }) {
   const ot = state.owntone;
   const sp = state.spotify;
@@ -163,6 +164,36 @@ export function buildUnifiedState({
             },
           ]
         : []),
+      ...(() => {
+        const k = karaokeSnapshot;
+        if (!k || !k.enabled) return [];
+        const detail =
+          k.status === "active"
+            ? "Live · vocals " +
+              k.vocal_level +
+              "% · " +
+              (k.latency_label || ("+" + (k.latency_ms || 0) + " ms"))
+            : k.status === "loading"
+              ? "Loading model…"
+              : k.status === "unavailable"
+                ? k.hint || "Unavailable"
+                : k.error || String(k.status || "on");
+        return [
+          {
+            stage: "Karaoke",
+            title: "Vocal removal (" + (k.mode === "mdx_kara" ? "Studio" : "Fast") + ")",
+            detail,
+            status:
+              k.status === "active"
+                ? "ok"
+                : k.status === "loading"
+                  ? "warn"
+                  : k.status === "off"
+                    ? "idle"
+                    : "error",
+          },
+        ];
+      })(),
       {
         stage: "Sync Engine",
         title: "OwnTone " + (ot.config?.version || "29.4"),
@@ -212,5 +243,19 @@ export function buildUnifiedState({
     },
     signalPath,
     sync_health: syncHealthPayload(),
+    karaoke: karaokeSnapshot || {
+      enabled: false,
+      vocal_level: 100,
+      mode: "umx",
+      status: "off",
+      available: false,
+      latency_ms: null,
+      latency_label: null,
+      provider: null,
+      worker_pid: null,
+      error: null,
+      hint: null,
+      modes: [],
+    },
   };
 }
