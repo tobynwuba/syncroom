@@ -1,0 +1,216 @@
+import { proxyExternalArtworkUrl } from "./artwork-proxy.mjs";
+
+/** Resolve preset output names to the ids OwnTone currently reports. */
+export function resolvePresets(outputs, presetConfig) {
+  const byName = new Map(outputs.map((o) => [String(o.name), String(o.id)]));
+  const resolved = {};
+  for (const [key, preset] of Object.entries(presetConfig)) {
+    const ids = [];
+    for (const name of preset.outputs || []) {
+      const id = byName.get(String(name));
+      if (id !== undefined) ids.push(id);
+    }
+    resolved[key] = { label: preset.label || key, outputs: ids };
+  }
+  return resolved;
+}
+
+export function detectActivePreset(outputs, presetConfig) {
+  const selectedIds = outputs
+    .filter((o) => o.selected)
+    .map((o) => String(o.id))
+    .sort();
+  for (const [key, preset] of Object.entries(resolvePresets(outputs, presetConfig))) {
+    const target = [...preset.outputs].sort();
+    if (
+      target.length === selectedIds.length &&
+      target.every((id, idx) => id === selectedIds[idx])
+    ) {
+      return key;
+    }
+  }
+  return "custom";
+}
+
+/**
+ * Build the SSE /api/state payload from OwnTone + Soloist application state.
+ */
+export function buildUnifiedState({
+  state,
+  connectDeviceName,
+  presetConfig,
+  currentQueueItem,
+  isPipeItem,
+  syncHealthPayload,
+}) {
+  const ot = state.owntone;
+  const sp = state.spotify;
+  const item = currentQueueItem();
+  const isPipe = isPipeItem(item);
+
+  let nowPlaying;
+  if (sp.connected && (sp.active || sp.title)) {
+    nowPlaying = {
+      source: "spotify",
+      title: sp.title || "Spotify Connect",
+      artist: sp.artist || sp.device_name || connectDeviceName,
+      album: sp.album || "",
+      artwork_url: proxyExternalArtworkUrl(sp.artwork_url),
+      duration_ms: sp.duration_ms || 0,
+      position_ms: sp.position_ms || 0,
+      position_updated_at: sp.position_updated_at || Date.now(),
+      state: sp.playing ? "play" : sp.paused ? "pause" : ot.player?.state || "stop",
+      audio_quality: sp.audio_quality || null,
+      device_name: sp.device_name || connectDeviceName,
+      can_seek: Boolean(sp.duration_ms > 0),
+      can_skip: true,
+    };
+  } else if (item && !isPipe) {
+    nowPlaying = {
+      source: "owntone",
+      title: item.title || "Unknown Track",
+      artist:
+        item.artist && item.artist !== "Unknown artist"
+          ? item.artist
+          : "Local Library",
+      album:
+        item.album && item.album !== "Unknown album"
+          ? item.album
+          : "",
+      artwork_url: item.artwork_url
+        ? "/api/artwork?path=" + encodeURIComponent(item.artwork_url)
+        : null,
+      duration_ms: ot.player?.item_length_ms || item.length_ms || 0,
+      position_ms: ot.player?.item_progress_ms || 0,
+      position_updated_at: ot.lastUpdated || Date.now(),
+      state: ot.player?.state || "stop",
+      audio_quality: item.samplerate
+        ? {
+            tier: item.type || "local",
+            sample_rate_hz: item.samplerate,
+          }
+        : null,
+      device_name: "OwnTone Library",
+      can_seek: Boolean((ot.player?.item_length_ms || item.length_ms || 0) > 0),
+      can_skip: ot.queue.length > 1,
+    };
+  } else {
+    nowPlaying = {
+      source: isPipe ? "spotify-pipe" : "idle",
+      title: isPipe ? "Spotify Connect Stream" : "Nothing Playing",
+      artist: isPipe
+        ? sp.connected
+          ? "Ready on " + connectDeviceName
+          : connectDeviceName + " (Spotify)"
+        : "Pick " + connectDeviceName + " in Spotify",
+      album: isPipe ? "Live FIFO -> OwnTone 29.4" : "",
+      artwork_url: null,
+      duration_ms: 0,
+      position_ms: 0,
+      position_updated_at: ot.lastUpdated || Date.now(),
+      state: ot.player?.state || "stop",
+      audio_quality: null,
+      device_name: connectDeviceName,
+      can_seek: false,
+      can_skip: sp.connected,
+    };
+  }
+
+  const selectedOutputs = ot.outputs.filter((o) => o.selected);
+  const sampleRateHz = state.pipeline.blackhole_sample_rate_hz || 44100;
+  const sampleRateLabel = (sampleRateHz / 1000).toFixed(1) + " kHz";
+  const isBitClean = sampleRateHz === 44100;
+  const isPlaying = nowPlaying.state === "play";
+
+  const signalPath = {
+    quality: !isPlaying ? "idle" : isBitClean ? "bit-clean" : "resampled",
+    label: !isPlaying
+      ? "Standby · " + sampleRateLabel
+      : isBitClean
+      ? "Lossless Path · 44.1 kHz"
+      : "Resampled · " + sampleRateLabel,
+    sample_rate_hz: sampleRateHz,
+    nodes: [
+      {
+        stage: "Source",
+        title:
+          nowPlaying.source === "owntone"
+            ? "OwnTone Local Library"
+            : "Spotify Connect (" + connectDeviceName + ")",
+        detail:
+          nowPlaying.audio_quality?.tier
+            ? String(nowPlaying.audio_quality.tier)
+            : nowPlaying.source === "owntone"
+            ? item?.type?.toUpperCase() || "PCM"
+            : "44.1 kHz 16-bit PCM",
+        status: isPlaying ? "ok" : "idle",
+      },
+      ...(nowPlaying.source !== "owntone"
+        ? [
+            {
+              stage: "Receiver",
+              title: "Spotify Soloist",
+              detail: sp.connected ? "WS Telemetry Live" : "Audio Active · WS Standby",
+              status: isPlaying ? "ok" : "idle",
+            },
+            {
+              stage: "Virtual Bus",
+              title: "BlackHole 2ch",
+              detail: isBitClean
+                ? "44.1 kHz Native (Zero SRC)"
+                : sampleRateLabel + " (SRC Active)",
+              status: isBitClean ? "ok" : "warn",
+            },
+          ]
+        : []),
+      {
+        stage: "Sync Engine",
+        title: "OwnTone " + (ot.config?.version || "29.4"),
+        detail: isPipe ? "FIFO Pipe · Multi-Protocol Clock" : "Direct Output",
+        status: ot.connected ? "ok" : "error",
+      },
+      ...selectedOutputs.map((o) => ({
+        stage: "Speaker",
+        title: o.name,
+        detail:
+          o.type +
+          " · " +
+          String(o.format || "pcm").toUpperCase() +
+          " · " +
+          (o.offset_ms > 0 ? "+" : "") +
+          o.offset_ms +
+          " ms",
+        status: isPlaying ? "ok" : "idle",
+        output_id: o.id,
+      })),
+    ],
+  };
+
+  return {
+    timestamp: Date.now(),
+    activePreset: detectActivePreset(ot.outputs, presetConfig),
+    presets: Object.entries(resolvePresets(ot.outputs, presetConfig)).map(([id, p]) => ({
+      id,
+      label: p.label,
+      outputs: p.outputs,
+    })),
+    outputs: ot.outputs,
+    player: ot.player,
+    nowPlaying,
+    spotify: {
+      connected: sp.connected,
+      active: sp.active,
+      playing: sp.playing,
+      device_name: sp.device_name,
+      volume: sp.volume,
+      audio_quality: sp.audio_quality,
+    },
+    owntone: {
+      connected: ot.connected,
+      wsConnected: ot.wsConnected,
+      version: ot.config?.version || "29.4",
+    },
+    signalPath,
+    sync_health: syncHealthPayload(),
+  };
+}

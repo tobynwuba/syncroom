@@ -2,7 +2,7 @@
 /**
  * Artwork checks: Soloist track-change clearing, Safari applyAlbumArt races,
  * and /api/artwork URL allowlist validation.
- * Run: node ui/test-artwork.mjs
+ * Run: node ui/tests/test-artwork.mjs
  */
 import {
   handleSoloistMessage,
@@ -10,7 +10,7 @@ import {
   buildUnifiedState,
   isAllowedArtworkUrl,
   proxyExternalArtworkUrl,
-} from "./server.mjs";
+} from "../server.mjs";
 
 let failed = 0;
 
@@ -256,7 +256,7 @@ const {
   clearAlbumArt,
   toArtworkSrc,
   getExpectedArtUrl,
-} = await import("./public/album-art.js");
+} = await import("../public/album-art.js");
 
 const coverA = "https://i.scdn.co/image/cover-a";
 const displayA = toArtworkSrc(coverA);
