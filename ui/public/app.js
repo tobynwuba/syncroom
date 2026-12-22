@@ -4,6 +4,9 @@ let currentState = null;
 let draggingKey = null;
 let toastTimer = null;
 let eventSource = null;
+/** Expected album-art URL currently loading or displayed; ignores stale load/error events. */
+let expectedArtUrl = null;
+let wakeRefreshTimer = null;
 
 function showToast(msg) {
   const el = $("toast");
@@ -128,22 +131,7 @@ function renderHero(st) {
   };
   $("source-badge").textContent = srcMap[np.source] || "MULTI-ROOM";
 
-  const artImg = $("album-art");
-  const artPlaceholder = $("art-placeholder");
-  const ambientBg = $("ambient-bg");
-
-  if (np.artwork_url) {
-    if (artImg.src !== new URL(np.artwork_url, location.origin).href) {
-      artImg.src = np.artwork_url;
-    }
-    artImg.classList.remove("hidden");
-    artPlaceholder.classList.add("hidden");
-    ambientBg.style.backgroundImage = "url(" + JSON.stringify(np.artwork_url) + ")";
-  } else {
-    artImg.classList.add("hidden");
-    artPlaceholder.classList.remove("hidden");
-    ambientBg.style.backgroundImage = "";
-  }
+  applyAlbumArt(np.artwork_url || null);
 
   const playing = np.state === "play";
   $("icon-play").classList.toggle("hidden", playing);
@@ -153,6 +141,62 @@ function renderHero(st) {
   $("btn-next").disabled = !np.can_skip;
   $("progress-slider").disabled = !np.can_seek;
   updateProgressUI();
+}
+
+function clearAlbumArt() {
+  const artImg = $("album-art");
+  const artPlaceholder = $("art-placeholder");
+  const ambientBg = $("ambient-bg");
+  expectedArtUrl = null;
+  artImg.removeAttribute("src");
+  artImg.classList.add("hidden");
+  artPlaceholder.classList.remove("hidden");
+  ambientBg.style.backgroundImage = "";
+}
+
+function applyAlbumArt(url) {
+  const artImg = $("album-art");
+  const artPlaceholder = $("art-placeholder");
+  const ambientBg = $("ambient-bg");
+
+  if (!url) {
+    clearAlbumArt();
+    return;
+  }
+
+  const absolute = new URL(url, location.origin).href;
+  expectedArtUrl = absolute;
+
+  // Same URL already showing — keep ambient in sync and ensure visibility.
+  if (artImg.getAttribute("src") === url && !artImg.classList.contains("hidden")) {
+    ambientBg.style.backgroundImage = "url(" + JSON.stringify(url) + ")";
+    artPlaceholder.classList.add("hidden");
+    return;
+  }
+
+  // New cover: hide previous art until this URL loads (or fails).
+  artImg.classList.add("hidden");
+  artPlaceholder.classList.remove("hidden");
+  ambientBg.style.backgroundImage = "";
+  artImg.src = url;
+}
+
+function onAlbumArtLoad() {
+  const artImg = $("album-art");
+  if (!expectedArtUrl) return;
+  // Ignore stale onload from a previous track's image.
+  if (artImg.src !== expectedArtUrl) return;
+  const url = artImg.getAttribute("src");
+  artImg.classList.remove("hidden");
+  $("art-placeholder").classList.add("hidden");
+  $("ambient-bg").style.backgroundImage = "url(" + JSON.stringify(url) + ")";
+}
+
+function onAlbumArtError() {
+  const artImg = $("album-art");
+  if (!expectedArtUrl) return;
+  if (artImg.src !== expectedArtUrl) return;
+  clearAlbumArt();
 }
 
 function updateProgressUI() {
@@ -539,10 +583,14 @@ window.addEventListener("keydown", (e) => {
 });
 
 // ---------------------------------------------------------------------------
-// SSE Live Sync
+// SSE Live Sync + iOS / PWA wake-up refresh
 // ---------------------------------------------------------------------------
 function connectSSE() {
-  if (eventSource) eventSource.close();
+  if (eventSource) {
+    try {
+      eventSource.close();
+    } catch {}
+  }
   eventSource = new EventSource("/api/events");
   eventSource.addEventListener("state", (ev) => {
     try {
@@ -554,7 +602,40 @@ function connectSSE() {
   };
 }
 
-api("/api/state").then(renderState).catch(() => {});
+function sseNeedsReconnect() {
+  if (!eventSource) return true;
+  // 0 = CONNECTING, 1 = OPEN, 2 = CLOSED — iOS often leaves CLOSED after backgrounding.
+  return eventSource.readyState === EventSource.CLOSED;
+}
+
+async function refreshStateFromServer() {
+  try {
+    const st = await api("/api/state", { cache: "no-store" });
+    renderState(st);
+  } catch {}
+}
+
+function wakeRefresh() {
+  refreshStateFromServer();
+  if (sseNeedsReconnect()) connectSSE();
+}
+
+/** Light debounce so visibilitychange + pageshow + focus do not triple-fire. */
+function scheduleWakeRefresh() {
+  clearTimeout(wakeRefreshTimer);
+  wakeRefreshTimer = setTimeout(wakeRefresh, 120);
+}
+
+$("album-art").addEventListener("load", onAlbumArtLoad);
+$("album-art").addEventListener("error", onAlbumArtError);
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") scheduleWakeRefresh();
+});
+window.addEventListener("pageshow", scheduleWakeRefresh);
+window.addEventListener("focus", scheduleWakeRefresh);
+
+api("/api/state", { cache: "no-store" }).then(renderState).catch(() => {});
 connectSSE();
 setInterval(updateProgressUI, 500);
 
