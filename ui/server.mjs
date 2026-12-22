@@ -320,6 +320,7 @@ const state = {
     shuffle: false,
     repeat: "off",
     uri: null,
+    track_key: null,
     lastEventAt: null,
   },
   pipeline: {
@@ -935,6 +936,23 @@ function handleSoloistMessage(raw) {
     pickSoloistCover(dec?.visual_identity?.cover) ||
     extractArtwork(track) ||
     extractArtwork(data);
+
+  // Prefer stable ids; fall back to title so a bare metadata event still
+  // counts as a track change and does not keep the previous cover.
+  const trackKey =
+    (typeof track?.uri === "string" && track.uri) ||
+    (track?.id != null && String(track.id)) ||
+    (track?.track_id != null && String(track.track_id)) ||
+    (typeof title === "string" && title) ||
+    null;
+
+  if (trackKey && trackKey !== sp.track_key) {
+    sp.track_key = trackKey;
+    if (!art) {
+      // New track without artwork yet — never show the previous cover.
+      sp.artwork_url = null;
+    }
+  }
   if (art) sp.artwork_url = art;
 
   const dur = dec?.playback?.duration_ms ?? track?.duration_ms ?? data.duration_ms ?? track?.length_ms;
@@ -1605,5 +1623,10 @@ export {
   probeAirPlayReceiver,
   AIRPLAY_RTSP_INFO_REQUEST,
   NC_BIN,
+  handleSoloistMessage,
+  state,
+  buildUnifiedState,
+  extractArtwork,
+  pickSoloistCover,
 };
 
