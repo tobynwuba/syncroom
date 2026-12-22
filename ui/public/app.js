@@ -63,7 +63,7 @@ function renderState(st) {
   renderPresets(st);
   renderMasterVolume(st);
   renderSpeakers(st);
-  renderRoomsBar(st);
+  renderRoomsButton(st);
   renderSignalPath(st);
   if (!$("diag-drawer").classList.contains("hidden")) {
     renderOffsets(st);
@@ -118,36 +118,50 @@ function renderTopbar(st) {
   }
   if (wsDot) wsDot.className = "ws-status-dot " + wsClass;
 
-  const q = st.signalPath?.quality || "idle";
+  const disconnected = !st.owntone?.connected;
+  let q = st.signalPath?.quality || "idle";
+  if (disconnected) q = "error";
+
   $("signal-dot").className = "signal-dot " + q;
   $("hero-signal-dot").className = "signal-dot " + q;
   $("modal-signal-dot").className = "signal-dot lg " + q;
+  const transportDot = $("transport-signal-dot");
+  if (transportDot) transportDot.className = "signal-dot " + q;
 
   const rate = ((st.signalPath?.sample_rate_hz || 44100) / 1000).toFixed(1) + " kHz";
-  $("hero-signal-text").textContent = q === "bit-clean" ? "44.1 kHz · Clean" : rate;
-  $("signal-label").textContent = q === "bit-clean" ? "Bit-Clean" : q === "resampled" ? "Resampled" : "Signal Path";
-}
+  const qualityLabel =
+    disconnected
+      ? "Disconnected"
+      : q === "bit-clean"
+        ? "44.1 kHz · Clean"
+        : q === "resampled"
+          ? rate + " · Resampled"
+          : rate;
+  $("hero-signal-text").textContent = q === "bit-clean" ? "44.1 kHz · Clean" : disconnected ? "Offline" : rate;
+  $("signal-label").textContent = q === "bit-clean" ? "Bit-Clean" : q === "resampled" ? "Resampled" : disconnected ? "Offline" : "Signal Path";
 
-function speakerLabel(count) {
-  if (count === 1) return "1 speaker";
-  return count + " speakers";
-}
-
-function renderRoomsBar(st) {
-  const el = $("rooms-bar-summary");
-  if (!el) return;
-  const outputs = st.outputs || [];
-  const active = outputs.filter((o) => o.selected).length;
-  const vol =
-    draggingKey === "master-vol"
-      ? Number($("master-vol-slider").value)
-      : (st.player?.volume ?? 0);
-  let presetLabel = "Custom";
-  if (st.activePreset) {
-    const match = (st.presets || []).find((p) => p.id === st.activePreset);
-    presetLabel = match?.label || st.activePreset;
+  const qualityBtn = $("btn-quality");
+  if (qualityBtn) {
+    const title = qualityLabel + " — View Signal Path";
+    qualityBtn.title = title;
+    qualityBtn.setAttribute("aria-label", title);
   }
-  el.textContent = presetLabel + " · " + speakerLabel(active) + " · " + vol + "%";
+}
+
+function renderRoomsButton(st) {
+  const btn = $("btn-rooms");
+  const badge = $("rooms-btn-badge");
+  if (!btn) return;
+  const active = (st.outputs || []).filter((o) => o.selected).length;
+  btn.classList.toggle("active", active > 0);
+  if (badge) {
+    if (active > 0) {
+      badge.textContent = String(active);
+      badge.classList.remove("hidden");
+    } else {
+      badge.classList.add("hidden");
+    }
+  }
 }
 
 function renderHero(st) {
@@ -461,7 +475,6 @@ $("master-vol-slider").addEventListener("pointercancel", () => { draggingKey = n
 $("master-vol-slider").addEventListener("input", (e) => {
   const v = Number(e.target.value);
   $("master-vol-val").textContent = v + "%";
-  if (currentState) renderRoomsBar(currentState);
   pushMasterVol(v);
 });
 
@@ -509,6 +522,7 @@ const openSignalModal = () => $("signal-modal").classList.remove("hidden");
 const closeSignalModal = () => $("signal-modal").classList.add("hidden");
 $("signal-path-btn").addEventListener("click", openSignalModal);
 $("hero-signal-chip").addEventListener("click", openSignalModal);
+$("btn-quality")?.addEventListener("click", openSignalModal);
 $("close-signal-modal").addEventListener("click", closeSignalModal);
 $("signal-modal").addEventListener("click", (e) => {
   if (e.target === $("signal-modal")) closeSignalModal();
@@ -517,7 +531,7 @@ $("signal-modal").addEventListener("click", (e) => {
 // Rooms & Speakers bottom sheet (mobile)
 const roomsSheet = $("rooms-sheet");
 const roomsSheetPanel = roomsSheet?.querySelector(".rooms-sheet-panel");
-const roomsBar = $("rooms-bar");
+const roomsBtn = $("btn-rooms");
 let roomsSheetDrag = null;
 
 function isMobileViewport() {
@@ -529,7 +543,7 @@ function openRoomsSheet() {
   roomsSheet.classList.add("open");
   roomsSheet.setAttribute("aria-hidden", "false");
   document.body.classList.add("rooms-sheet-open");
-  if (roomsBar) roomsBar.setAttribute("aria-expanded", "true");
+  if (roomsBtn) roomsBtn.setAttribute("aria-expanded", "true");
   if (roomsSheetPanel) {
     roomsSheetPanel.style.transform = "";
     roomsSheetPanel.setAttribute("role", "dialog");
@@ -542,7 +556,7 @@ function closeRoomsSheet() {
   roomsSheet.classList.remove("open");
   roomsSheet.setAttribute("aria-hidden", "true");
   document.body.classList.remove("rooms-sheet-open");
-  if (roomsBar) roomsBar.setAttribute("aria-expanded", "false");
+  if (roomsBtn) roomsBtn.setAttribute("aria-expanded", "false");
   if (roomsSheetPanel) {
     roomsSheetPanel.classList.remove("dragging");
     roomsSheetPanel.style.transform = "";
@@ -552,9 +566,7 @@ function closeRoomsSheet() {
   roomsSheetDrag = null;
 }
 
-if (roomsBar) {
-  roomsBar.addEventListener("click", openRoomsSheet);
-}
+roomsBtn?.addEventListener("click", openRoomsSheet);
 $("close-rooms-sheet")?.addEventListener("click", closeRoomsSheet);
 $("rooms-sheet-backdrop")?.addEventListener("click", closeRoomsSheet);
 

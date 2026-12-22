@@ -92,7 +92,7 @@ body.rooms-sheet-open {
   }
 
   .app-shell {
-    padding: calc(10px + env(safe-area-inset-top)) 14px calc(88px + env(safe-area-inset-bottom));
+    padding: calc(10px + env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom));
   }
 }
 
@@ -320,6 +320,11 @@ body.rooms-sheet-open {
   box-shadow: 0 0 6px rgba(100, 116, 139, 0.5);
 }
 
+.signal-dot.error {
+  background: var(--danger);
+  box-shadow: 0 0 12px rgba(248, 113, 113, 0.85);
+}
+
 /* Main Grid */
 .main-grid {
   display: grid;
@@ -528,9 +533,44 @@ body.rooms-sheet-open {
   background: #ffffff;
 }
 
+.transport-btn.transport-side {
+  width: 44px;
+  height: 44px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  position: relative;
+}
+
+.transport-btn.transport-side:hover {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: transparent;
+}
+
+.transport-btn.transport-side.active {
+  color: var(--accent);
+}
+
+.rooms-btn-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #0b0c10;
+  font-size: 0.65rem;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  box-shadow: 0 0 0 2px rgba(11, 12, 16, 0.65);
+}
+
 /* Rooms sheet + zones column
    Desktop (>=880px): rooms-sheet is a transparent grid cell; chrome hidden.
-   Mobile (<880px): sticky bar + slide-up bottom sheet. */
+   Mobile (<880px): slide-up bottom sheet opened from transport speaker button. */
 .rooms-sheet {
   min-width: 0;
 }
@@ -553,30 +593,76 @@ body.rooms-sheet-open {
   gap: 16px;
 }
 
-.rooms-bar {
-  display: none;
-}
-
 @media (max-width: 879px) {
   .main-grid {
-    gap: 12px;
+    gap: 8px;
   }
 
+  .hero-card.card,
   .hero-card {
-    gap: 14px;
-    padding: 16px;
+    gap: 18px;
+    padding: 8px 4px 4px;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
   }
 
   .art-frame {
-    max-width: min(280px, 68vw);
+    max-width: min(300px, 78vw);
+    border: none;
+    box-shadow:
+      0 18px 48px rgba(0, 0, 0, 0.55),
+      0 4px 14px rgba(0, 0, 0, 0.35);
+  }
+
+  .track-meta {
+    text-align: center;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .meta-kicker {
+    justify-content: center;
+    width: 100%;
+  }
+
+  .source-badge {
+    font-size: 0.65rem;
+    letter-spacing: 0.12em;
+    opacity: 0.85;
   }
 
   .track-title {
-    font-size: 1.28rem;
+    font-size: 1.32rem;
+    margin-top: 4px;
+  }
+
+  .track-artist {
+    font-size: 1rem;
+  }
+
+  .track-album {
+    font-size: 0.82rem;
   }
 
   .transport-row {
-    gap: 20px;
+    display: grid;
+    grid-template-columns: 44px 48px 62px 48px 44px;
+    align-items: center;
+    justify-content: center;
+    justify-items: center;
+    gap: 10px;
+    width: 100%;
+    max-width: 340px;
+    margin: 0 auto;
+    padding-top: 6px;
+  }
+
+  .transport-row .mobile-only {
+    display: grid !important;
   }
 
   .rooms-sheet {
@@ -683,62 +769,6 @@ body.rooms-sheet-open {
 
   .rooms-sheet .zones-col .card {
     padding: 16px;
-  }
-
-  .rooms-bar {
-    position: fixed;
-    left: 12px;
-    right: 12px;
-    bottom: calc(12px + env(safe-area-inset-bottom));
-    z-index: 30;
-    display: flex !important;
-    align-items: center;
-    gap: 10px;
-    width: auto;
-    padding: 12px 14px;
-    border-radius: 16px;
-    border: 1px solid var(--border-strong);
-    background: rgba(19, 21, 27, 0.92);
-    color: var(--text);
-    backdrop-filter: blur(20px);
-    -webkit-backdrop-filter: blur(20px);
-    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
-    cursor: pointer;
-    font: inherit;
-    text-align: left;
-  }
-
-  .rooms-bar:active {
-    transform: scale(0.985);
-  }
-
-  .rooms-bar-icon {
-    flex-shrink: 0;
-    color: var(--accent);
-    display: grid;
-    place-items: center;
-  }
-
-  .rooms-bar-summary {
-    flex: 1;
-    min-width: 0;
-    font-size: 0.86rem;
-    font-weight: 600;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .rooms-bar-chevron {
-    flex-shrink: 0;
-    color: var(--text-muted);
-    display: grid;
-    place-items: center;
-  }
-
-  body.rooms-sheet-open .rooms-bar {
-    opacity: 0;
-    pointer-events: none;
   }
 }
 
@@ -1312,12 +1342,6 @@ body.rooms-sheet-open {
   border-radius: 999px;
   font-size: 0.86rem;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
-}
-
-@media (max-width: 879px) {
-  .toast {
-    bottom: calc(78px + env(safe-area-inset-bottom));
-  }
 }
 
 @media (max-width: 480px) {
