@@ -30,12 +30,18 @@ import array
 import errno
 import json
 import os
-import select
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
+
+# karaoke_pipe_io.py lives next to this script (repo macos/ or installed bin/).
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+from karaoke_pipe_io import WorkerPipeIO  # noqa: E402
 
 # Paths default to ~/audio/owntone/... and can be overridden with environment variables.
 AUDIO_HOME = os.environ.get("AUDIO_HOME", os.path.expanduser("~/audio"))
@@ -187,7 +193,7 @@ class KaraokeBridge:
         self.proc = None
         self.mode = None
         self.enabled = False
-        self._out_buf = bytearray()
+        self._io = None  # WorkerPipeIO while worker is live
         self._primed = False  # True once worker has emitted audio
         self._last_control_check = 0.0
         self._last_ctrl_mtime = None
@@ -224,6 +230,12 @@ class KaraokeBridge:
             ),
         )
         log(f"karaoke worker error hold: {err or error_msg}")
+
+    def _stop_io(self):
+        io = self._io
+        self._io = None
+        if io is not None:
+            io.stop(close_stdin=True)
 
     def poll_control(self):
         now = time.time()
@@ -283,12 +295,12 @@ class KaraokeBridge:
         # Reap a dead worker without crash-looping.
         if self.proc is not None and self.proc.poll() is not None:
             rc = self.proc.returncode
+            self._stop_io()
             self.proc = None
             self.enabled = False
             prev_mode = self.mode
             self.mode = None
             self._primed = False
-            self._out_buf.clear()
             if rc:
                 self._enter_error_hold(
                     ctrl,
@@ -375,6 +387,8 @@ class KaraokeBridge:
             self._hold_control_fp = control_fingerprint(read_control())
             return
 
+        self._io = WorkerPipeIO(self.proc)
+
         def _drain_stderr():
             try:
                 while True:
@@ -390,24 +404,21 @@ class KaraokeBridge:
             except Exception:
                 pass
 
-        import threading
-
         t = threading.Thread(target=_drain_stderr, name="karaoke-stderr", daemon=True)
         t.start()
         self.enabled = True
         self.mode = mode
-        self._out_buf.clear()
         self._primed = False
         self._stopping = False
 
     def stop(self, reason="off", keep_status=False):
         proc = self.proc
         self._stopping = True
-        self.proc = None
         self.enabled = False
         self.mode = None
-        self._out_buf.clear()
         self._primed = False
+        self._stop_io()
+        self.proc = None
         if proc is None:
             if not keep_status:
                 write_json(STATUS_PATH, default_status(status="off"))
@@ -420,12 +431,7 @@ class KaraokeBridge:
         else:
             log(f"stopping karaoke worker (reason={reason})")
         try:
-            if proc.stdin:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-            # Give a clean exit a moment (worker sees EOF on stdin).
+            # stdin already closed by WorkerPipeIO.stop; wait for clean exit.
             try:
                 proc.wait(timeout=1.5)
             except subprocess.TimeoutExpired:
@@ -441,35 +447,16 @@ class KaraokeBridge:
             write_json(STATUS_PATH, default_status(status="off"))
         self._stopping = False
 
-    def _read_available(self):
-        if not self.proc or not self.proc.stdout:
-            return
-        fd = self.proc.stdout.fileno()
-        while True:
-            try:
-                ready, _, _ = select.select([fd], [], [], 0)
-            except (ValueError, OSError):
-                break
-            if not ready:
-                break
-            try:
-                chunk = os.read(fd, 65536)
-            except OSError:
-                break
-            if not chunk:
-                break
-            self._out_buf.extend(chunk)
-
     def _note_unexpected_pipe_close(self, detail):
         """Worker died while still enabled — hold error, keep passthrough."""
         ctrl = read_control()
         mode = self.mode or ctrl.get("mode") or "umx"
         vocal_level = ctrl.get("vocal_level", 100)
+        self._stop_io()
         self.proc = None
         self.enabled = False
         self.mode = None
         self._primed = False
-        self._out_buf.clear()
         self._enter_error_hold(ctrl, detail, mode, vocal_level)
 
     def process(self, buf):
@@ -478,47 +465,32 @@ class KaraokeBridge:
         While the worker is warming up (loading model / filling first OLA
         chunk), passthrough keeps OwnTone's pipe fed so it does not wedge.
         Once the worker emits audio we switch to its output exclusively.
+
+        stdin writes and stdout reads happen on daemon threads so a 176–522 KB
+        karaoke hop cannot deadlock the capture loop against the 64 KB pipe.
         """
         self.poll_control()
-        if self._hold_error or not self.enabled or self.proc is None or self.proc.stdin is None:
+        if self._hold_error or not self.enabled or self.proc is None or self._io is None:
             return [buf]
 
-        try:
-            self.proc.stdin.write(buf)
-            self.proc.stdin.flush()
-        except BrokenPipeError:
+        if self._io.write_failed():
             if self._stopping or not self.enabled:
-                # Intentional Off/restart — do not log as broken-pipe crash.
-                self.proc = None
                 return [buf]
             self._note_unexpected_pipe_close("karaoke worker stdin closed unexpectedly")
             return [buf]
-        except OSError as e:
-            if self._stopping or not self.enabled:
-                self.proc = None
-                return [buf]
-            self._note_unexpected_pipe_close(f"karaoke stdin write failed: {e}")
-            return [buf]
 
-        self._read_available()
-        if not self._out_buf and self.proc and self.proc.poll() is None:
-            try:
-                fd = self.proc.stdout.fileno()
-                select.select([fd], [], [], 0.01)
-            except (ValueError, OSError):
-                pass
-            self._read_available()
-
-        out = []
-        while len(self._out_buf) >= CHUNK:
-            out.append(bytes(self._out_buf[:CHUNK]))
-            del self._out_buf[:CHUNK]
+        submitted = self._io.submit(buf)
+        out = self._io.take_chunks(CHUNK)
         if out:
             if not self._primed:
                 log("karaoke worker producing audio; leaving passthrough")
                 self._primed = True
             return out
         if not self._primed:
+            # Warmup (or write queue briefly full): keep the pipe alive.
+            return [buf]
+        if not submitted and self._io.write_failed():
+            self._note_unexpected_pipe_close("karaoke worker stdin closed unexpectedly")
             return [buf]
         return []
 

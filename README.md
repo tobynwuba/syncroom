@@ -184,7 +184,8 @@ uninstall.sh    Matching uninstaller (bootout LaunchAgents; optional prefix dele
 ui/             SyncRoom server entrypoint (server.mjs), lib/ modules, PWA assets,
                 config.example.json, and tests/
 macos/          blackhole-capture, coreaudio-id, blackhole-rate, blackhole-to-pipe.py,
-                karaoke_worker.py, karaoke_dsp.py, update-soloist.sh, Makefile
+                karaoke_worker.py, karaoke_dsp.py, karaoke_pipe_io.py, update-soloist.sh,
+                Makefile
 calibration/    generate-click-sync.py, measure-sync.py
 patches/        OwnTone 29.4 pulse.c NULL-stream flush fix
 templates/      owntone.conf, scripts/ (Soloist + helpers), LaunchAgent plists
