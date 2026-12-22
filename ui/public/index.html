@@ -30,6 +30,9 @@
       </div>
 
       <div class="topbar-actions">
+        <button id="resync-btn" class="pill-btn resync-btn" type="button" title="Re-lock speaker sync clock">
+          Resync
+        </button>
         <button id="signal-path-btn" class="pill-btn signal-btn" type="button" title="Signal Path">
           <span id="signal-dot" class="signal-dot idle"></span>
           <span id="signal-label">Signal Path</span>
@@ -50,6 +53,14 @@
         </button>
       </div>
     </header>
+
+    <div id="slip-banner" class="slip-banner hidden" role="alert">
+      <div class="slip-banner-copy">
+        <strong>Sync slip detected</strong>
+        <span id="slip-banner-detail">PulseAudio underrun</span>
+      </div>
+      <button id="slip-resync-btn" class="slip-resync-btn" type="button">Resync Now</button>
+    </div>
 
     <main class="main-grid">
       <!-- Now Playing Hero -->
@@ -196,9 +207,14 @@
         <div class="section-head">
           <h4>Recovery</h4>
         </div>
-        <button id="restart-owntone-btn" class="danger-btn" type="button">
-          Restart OwnTone Daemon
-        </button>
+        <div class="recovery-actions">
+          <button id="drawer-resync-btn" class="secondary-btn" type="button">
+            Resync Speakers
+          </button>
+          <button id="restart-owntone-btn" class="danger-btn" type="button">
+            Restart OwnTone Daemon
+          </button>
+        </div>
       </div>
     </div>
   </div>

@@ -8,6 +8,8 @@
   "airplay_probe_label": "Living Room Speakers",
   "owntone_launchd_label": "com.YOUR_USER.owntone",
   "connect_device_name": "SyncRoom",
+  "auto_pause_idle_sec": 20,
+  "owntone_log_path": "",
   "presets": {
     "whole-flat": {
       "label": "Whole Flat",

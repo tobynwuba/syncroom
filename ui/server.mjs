@@ -5,6 +5,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import {
+  LogTailer,
+  isUnderrunLogLine,
+  defaultOwntoneLogPath,
+  createIdleController,
+  buildSyncHealthSnapshot,
+} from "./sync-health.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -52,6 +59,15 @@ const OWNTONE_LAUNCHD_LABEL = String(
 );
 
 const CONNECT_DEVICE_NAME = String(setting("CONNECT_DEVICE_NAME", "connect_device_name", "SyncRoom"));
+
+// Auto-pause OwnTone when Spotify Connect has been idle this many seconds (0 = off).
+const AUTO_PAUSE_IDLE_SEC = Number(setting("AUTO_PAUSE_IDLE_SEC", "auto_pause_idle_sec", 20));
+
+// OwnTone daemon log path for PulseAudio underrun / sync-slip detection.
+// Empty config/env values fall back to ~/audio/owntone/var/log/owntone.log.
+const OWNTONE_LOG_PATH = String(
+  setting("OWNTONE_LOG_PATH", "owntone_log_path", "") || defaultOwntoneLogPath()
+);
 
 // Presets: { "<id>": { "label": "...", "outputs": ["<OwnTone output name>", ...] } }
 const PRESET_CONFIG = fileConfig.presets || {
@@ -288,6 +304,7 @@ const state = {
   spotify: {
     connected: false,
     active: false,
+    activeKnown: false,
     playing: false,
     paused: false,
     title: null,
@@ -310,9 +327,79 @@ const state = {
     native_441: true,
     checked_at: null,
   },
+  syncHealth: {
+    slip_detected: false,
+    last_underrun_at: null,
+    last_underrun_reason: null,
+  },
 };
 
 const sseClients = new Set();
+
+// Previous OwnTone player state — used to clear slip on stop/pause -> play.
+let prevOwntonePlayerState = null;
+let resyncInFlight = false;
+
+const idleController = createIdleController({ idleSec: AUTO_PAUSE_IDLE_SEC });
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function currentQueueItem() {
+  const ot = state.owntone;
+  return ot.queue.find((item) => item.id === ot.player?.item_id) || ot.queue[0] || null;
+}
+
+function isPipeItem(item) {
+  if (!item) return false;
+  return item.data_kind === "pipe" || item.title === "spotify.pipe";
+}
+
+function queueHasPipe() {
+  return state.owntone.queue.some(isPipeItem) || isPipeItem(currentQueueItem());
+}
+
+function isOwntonePlayingPipe() {
+  return state.owntone.player?.state === "play" && isPipeItem(currentQueueItem());
+}
+
+function isOwntoneStoppedOrPaused() {
+  const s = state.owntone.player?.state;
+  return s === "stop" || s === "pause" || !s;
+}
+
+function syncHealthPayload() {
+  return buildSyncHealthSnapshot({
+    slipDetected: state.syncHealth.slip_detected,
+    lastUnderrunAt: state.syncHealth.last_underrun_at,
+    lastUnderrunReason: state.syncHealth.last_underrun_reason,
+    autoPauseIdleSec: AUTO_PAUSE_IDLE_SEC,
+  });
+}
+
+function clearSlipDetected(reason) {
+  if (!state.syncHealth.slip_detected) return;
+  state.syncHealth.slip_detected = false;
+  log("[SyncHealth] Cleared slip_detected" + (reason ? " (" + reason + ")" : ""));
+}
+
+function noteUnderrun(line) {
+  state.syncHealth.slip_detected = true;
+  state.syncHealth.last_underrun_at = Date.now();
+  state.syncHealth.last_underrun_reason = String(line).slice(0, 240);
+  log("[SyncHealth] Underrun / sync slip:", state.syncHealth.last_underrun_reason);
+  broadcastState();
+}
+
+function notePlayerStateTransition(nextState) {
+  const prev = prevOwntonePlayerState;
+  prevOwntonePlayerState = nextState || null;
+  if (!nextState) return;
+  if ((prev === "stop" || prev === "pause") && nextState === "play") {
+    clearSlipDetected("owntone " + prev + " -> play");
+  }
+}
 
 // Resolve preset output names to the ids OwnTone currently reports.
 function resolvePresets(outputs) {
@@ -349,11 +436,8 @@ function detectActivePreset(outputs) {
 function buildUnifiedState() {
   const ot = state.owntone;
   const sp = state.spotify;
-  const currentQueueItem =
-    ot.queue.find((item) => item.id === ot.player?.item_id) || ot.queue[0] || null;
-  const isPipe =
-    currentQueueItem?.data_kind === "pipe" ||
-    currentQueueItem?.title === "spotify.pipe";
+  const item = currentQueueItem();
+  const isPipe = isPipeItem(item);
 
   let nowPlaying;
   if (sp.connected && (sp.active || sp.title)) {
@@ -372,33 +456,33 @@ function buildUnifiedState() {
       can_seek: Boolean(sp.duration_ms > 0),
       can_skip: true,
     };
-  } else if (currentQueueItem && !isPipe) {
+  } else if (item && !isPipe) {
     nowPlaying = {
       source: "owntone",
-      title: currentQueueItem.title || "Unknown Track",
+      title: item.title || "Unknown Track",
       artist:
-        currentQueueItem.artist && currentQueueItem.artist !== "Unknown artist"
-          ? currentQueueItem.artist
+        item.artist && item.artist !== "Unknown artist"
+          ? item.artist
           : "Local Library",
       album:
-        currentQueueItem.album && currentQueueItem.album !== "Unknown album"
-          ? currentQueueItem.album
+        item.album && item.album !== "Unknown album"
+          ? item.album
           : "",
-      artwork_url: currentQueueItem.artwork_url
-        ? "/api/artwork?path=" + encodeURIComponent(currentQueueItem.artwork_url)
+      artwork_url: item.artwork_url
+        ? "/api/artwork?path=" + encodeURIComponent(item.artwork_url)
         : null,
-      duration_ms: ot.player?.item_length_ms || currentQueueItem.length_ms || 0,
+      duration_ms: ot.player?.item_length_ms || item.length_ms || 0,
       position_ms: ot.player?.item_progress_ms || 0,
       position_updated_at: ot.lastUpdated || Date.now(),
       state: ot.player?.state || "stop",
-      audio_quality: currentQueueItem.samplerate
+      audio_quality: item.samplerate
         ? {
-            tier: currentQueueItem.type || "local",
-            sample_rate_hz: currentQueueItem.samplerate,
+            tier: item.type || "local",
+            sample_rate_hz: item.samplerate,
           }
         : null,
       device_name: "OwnTone Library",
-      can_seek: Boolean((ot.player?.item_length_ms || currentQueueItem.length_ms || 0) > 0),
+      can_seek: Boolean((ot.player?.item_length_ms || item.length_ms || 0) > 0),
       can_skip: ot.queue.length > 1,
     };
   } else {
@@ -448,7 +532,7 @@ function buildUnifiedState() {
           nowPlaying.audio_quality?.tier
             ? String(nowPlaying.audio_quality.tier)
             : nowPlaying.source === "owntone"
-            ? currentQueueItem?.type?.toUpperCase() || "PCM"
+            ? item?.type?.toUpperCase() || "PCM"
             : "44.1 kHz 16-bit PCM",
         status: isPlaying ? "ok" : "idle",
       },
@@ -518,6 +602,7 @@ function buildUnifiedState() {
       version: ot.config?.version || "29.4",
     },
     signalPath,
+    sync_health: syncHealthPayload(),
   };
 }
 
@@ -557,6 +642,7 @@ let refreshInFlight = false;
 async function refreshOwnTone(includeConfig = false) {
   if (refreshInFlight) return;
   refreshInFlight = true;
+  const prevState = state.owntone.player?.state || null;
   try {
     const calls = [
       owntoneFetch("/api/outputs"),
@@ -582,6 +668,22 @@ async function refreshOwnTone(includeConfig = false) {
     state.owntone.connected = outputsRes.ok && playerRes.ok;
     state.owntone.error = state.owntone.connected ? null : "OwnTone API unavailable";
     state.owntone.lastUpdated = Date.now();
+
+    const nextState = state.owntone.player?.state || null;
+    // Detect manual OwnTone pause while Spotify is still playing (don't fight the user).
+    if (
+      prevState === "play" &&
+      (nextState === "pause" || nextState === "stop") &&
+      state.spotify.connected &&
+      state.spotify.playing &&
+      !idleController.actionInFlight &&
+      !resyncInFlight
+    ) {
+      idleController.suppressAutoResume = true;
+      idleController.weAutoStopped = false;
+      log("[IdlePause] Manual OwnTone pause/stop while Spotify playing — suppressing auto-resume");
+    }
+    notePlayerStateTransition(nextState);
     broadcastState();
   } catch (err) {
     state.owntone.connected = false;
@@ -589,6 +691,99 @@ async function refreshOwnTone(includeConfig = false) {
     broadcastState();
   } finally {
     refreshInFlight = false;
+  }
+}
+
+async function applyIdleAction(action) {
+  if (!action || idleController.actionInFlight) return;
+  idleController.markActionStart();
+  try {
+    if (action === "stop") {
+      if (!isOwntonePlayingPipe()) return;
+      log("[IdlePause] Spotify idle for " + AUTO_PAUSE_IDLE_SEC + "s — stopping OwnTone pipe session");
+      await owntoneFetch("/api/player/stop", { method: "PUT" });
+      await refreshOwnTone(false);
+    } else if (action === "play") {
+      if (!queueHasPipe()) {
+        log("[IdlePause] Spotify playing again but OwnTone queue has no pipe item — skipping auto-play");
+        return;
+      }
+      if (!isOwntoneStoppedOrPaused()) return;
+      log("[IdlePause] Spotify playing again — starting OwnTone pipe session");
+      await owntoneFetch("/api/player/play", { method: "PUT" });
+      await refreshOwnTone(false);
+    }
+  } catch (err) {
+    log("[IdlePause] Action failed:", action, err.message);
+  } finally {
+    idleController.markActionDone();
+  }
+}
+
+function tickIdleController() {
+  if (AUTO_PAUSE_IDLE_SEC <= 0) return;
+  const action = idleController.tick({
+    soloistConnected: state.spotify.connected,
+    spotifyPlaying: state.spotify.playing,
+    // Only pass active when Soloist has explicitly reported it.
+    spotifyActive: state.spotify.activeKnown ? state.spotify.active : undefined,
+    owntonePlayingPipe: isOwntonePlayingPipe(),
+    owntoneStoppedOrPaused: isOwntoneStoppedOrPaused(),
+    queueHasPipe: queueHasPipe(),
+  });
+  if (action) applyIdleAction(action);
+}
+
+async function resyncOwnTone() {
+  if (resyncInFlight) {
+    return { ok: false, status: 409, error: "Resync already in progress" };
+  }
+  resyncInFlight = true;
+  try {
+    await refreshOwnTone(false);
+    log("[Resync] Stopping OwnTone for clean clock reset");
+    const stopRes = await owntoneFetch("/api/player/stop", { method: "PUT" });
+    await sleep(400);
+    const playRes = await owntoneFetch("/api/player/play", { method: "PUT" });
+    await refreshOwnTone(false);
+    const playing = state.owntone.player?.state === "play";
+    clearSlipDetected("resync");
+    broadcastState();
+    return {
+      ok: playing,
+      status: playing ? 200 : 502,
+      stopped: stopRes.ok,
+      played: playRes.ok,
+      player_state: state.owntone.player?.state || null,
+      sync_health: syncHealthPayload(),
+      state: buildUnifiedState(),
+      error: playing ? null : "OwnTone did not return to play after resync",
+    };
+  } catch (err) {
+    return { ok: false, status: 500, error: err.message };
+  } finally {
+    resyncInFlight = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// OwnTone log watcher (PulseAudio underrun / sync slip)
+// ---------------------------------------------------------------------------
+const logTailer = new LogTailer(OWNTONE_LOG_PATH, {
+  startAtEof: true,
+  onLine: (line) => {
+    if (isUnderrunLogLine(line)) noteUnderrun(line);
+  },
+});
+
+function pollOwntoneLog() {
+  try {
+    logTailer.poll();
+  } catch (err) {
+    // Missing or unreadable log is fine — tolerate silently.
+    if (err && err.code !== "ENOENT") {
+      // Keep quiet for routine absences; only unexpected failures are logged once.
+    }
   }
 }
 
@@ -685,8 +880,14 @@ function handleSoloistMessage(raw) {
   const track = data.item || data.track || data.current_track || data.metadata || data;
   const dec = track?.decorations || null;
 
-  if (typeof data.active === "boolean") sp.active = data.active;
-  if (typeof data.is_active === "boolean") sp.active = data.is_active;
+  if (typeof data.active === "boolean") {
+    sp.active = data.active;
+    sp.activeKnown = true;
+  }
+  if (typeof data.is_active === "boolean") {
+    sp.active = data.is_active;
+    sp.activeKnown = true;
+  }
   if (typeof data.device_name === "string" && data.device_name) {
     sp.device_name = data.device_name;
   }
@@ -750,6 +951,7 @@ function handleSoloistMessage(raw) {
   if (typeof data.options?.repeat === "string") sp.repeat = data.options.repeat;
 
   broadcastState();
+  tickIdleController();
 }
 
 const soloistWS = new SimpleWS({
@@ -1027,6 +1229,7 @@ async function getHealthReport() {
       ...airplayProbe,
     },
     pipeline: state.pipeline,
+    sync_health: syncHealthPayload(),
   };
 }
 
@@ -1161,6 +1364,12 @@ const server = http.createServer(async (req, res) => {
     if (method === "GET" && pathname === "/api/health") {
       const report = await getHealthReport();
       return sendJSON(res, 200, report);
+    }
+
+    // One-tap resync: stop -> brief wait -> play to re-lock the OwnTone clock
+    if (method === "POST" && pathname === "/api/resync") {
+      const result = await resyncOwnTone();
+      return sendJSON(res, result.status || (result.ok ? 200 : 500), result);
     }
 
     // Restart OwnTone
@@ -1358,8 +1567,22 @@ async function main() {
   soloistWS.start();
   checkBlackHoleSampleRate();
 
+  const logInit = logTailer.init();
+  if (logInit.missing) {
+    log("[SyncHealth] OwnTone log not found yet (will retry):", OWNTONE_LOG_PATH);
+  } else {
+    log("[SyncHealth] Tailing OwnTone log from EOF:", OWNTONE_LOG_PATH, "offset=" + logInit.offset);
+  }
+
   setInterval(() => refreshOwnTone(false), 5000);
   setInterval(() => checkBlackHoleSampleRate(), 60000);
+  setInterval(pollOwntoneLog, 2000);
+  if (AUTO_PAUSE_IDLE_SEC > 0) {
+    setInterval(tickIdleController, 1000);
+    log("[IdlePause] Auto-pause when Spotify idle for", AUTO_PAUSE_IDLE_SEC, "s");
+  } else {
+    log("[IdlePause] Disabled (auto_pause_idle_sec=0)");
+  }
 
   server.listen(PORT, HOST, () => {
     log("SyncRoom UI server listening on http://" + HOST + ":" + PORT);
