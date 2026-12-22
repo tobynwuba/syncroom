@@ -1,11 +1,15 @@
+import {
+  applyAlbumArt,
+  onAlbumArtLoad,
+  onAlbumArtError,
+} from "./album-art.js";
+
 const $ = (id) => document.getElementById(id);
 
 let currentState = null;
 let draggingKey = null;
 let toastTimer = null;
 let eventSource = null;
-/** Expected album-art URL currently loading or displayed; ignores stale load/error events. */
-let expectedArtUrl = null;
 let wakeRefreshTimer = null;
 
 function showToast(msg) {
@@ -141,62 +145,6 @@ function renderHero(st) {
   $("btn-next").disabled = !np.can_skip;
   $("progress-slider").disabled = !np.can_seek;
   updateProgressUI();
-}
-
-function clearAlbumArt() {
-  const artImg = $("album-art");
-  const artPlaceholder = $("art-placeholder");
-  const ambientBg = $("ambient-bg");
-  expectedArtUrl = null;
-  artImg.removeAttribute("src");
-  artImg.classList.add("hidden");
-  artPlaceholder.classList.remove("hidden");
-  ambientBg.style.backgroundImage = "";
-}
-
-function applyAlbumArt(url) {
-  const artImg = $("album-art");
-  const artPlaceholder = $("art-placeholder");
-  const ambientBg = $("ambient-bg");
-
-  if (!url) {
-    clearAlbumArt();
-    return;
-  }
-
-  const absolute = new URL(url, location.origin).href;
-  expectedArtUrl = absolute;
-
-  // Same URL already showing — keep ambient in sync and ensure visibility.
-  if (artImg.getAttribute("src") === url && !artImg.classList.contains("hidden")) {
-    ambientBg.style.backgroundImage = "url(" + JSON.stringify(url) + ")";
-    artPlaceholder.classList.add("hidden");
-    return;
-  }
-
-  // New cover: hide previous art until this URL loads (or fails).
-  artImg.classList.add("hidden");
-  artPlaceholder.classList.remove("hidden");
-  ambientBg.style.backgroundImage = "";
-  artImg.src = url;
-}
-
-function onAlbumArtLoad() {
-  const artImg = $("album-art");
-  if (!expectedArtUrl) return;
-  // Ignore stale onload from a previous track's image.
-  if (artImg.src !== expectedArtUrl) return;
-  const url = artImg.getAttribute("src");
-  artImg.classList.remove("hidden");
-  $("art-placeholder").classList.add("hidden");
-  $("ambient-bg").style.backgroundImage = "url(" + JSON.stringify(url) + ")";
-}
-
-function onAlbumArtError() {
-  const artImg = $("album-art");
-  if (!expectedArtUrl) return;
-  if (artImg.src !== expectedArtUrl) return;
-  clearAlbumArt();
 }
 
 function updateProgressUI() {
