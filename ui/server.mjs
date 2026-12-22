@@ -826,14 +826,112 @@ function pgrepCheck(pattern) {
   });
 }
 
-function probeAirPlayReceiver() {
+const AIRPLAY_RTSP_INFO_REQUEST =
+  "GET /info RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: SyncRoomUI/1.0\r\n\r\n";
+// Override with SYNCROOM_NC_BIN only for tests; production uses macOS /usr/bin/nc.
+const NC_BIN = process.env.SYNCROOM_NC_BIN || "/usr/bin/nc";
+
+// macOS Local Network TCC can block Node (e.g. /usr/local/bin/node under launchd)
+// from opening LAN sockets with EHOSTUNREACH / EACCES / EPERM, while /usr/bin/nc
+// still reaches the same AirPlay receiver. Fall back to nc in that case.
+function isLocalNetworkPrivacyError(err) {
+  const code = err && err.code;
+  return code === "EHOSTUNREACH" || code === "EACCES" || code === "EPERM";
+}
+
+function probeAirPlayViaNcConnect(host, port) {
+  return new Promise((resolve) => {
+    execFile(
+      NC_BIN,
+      ["-z", "-w", "2", String(host), String(port)],
+      { timeout: 2500, maxBuffer: 65536 },
+      (err) => {
+        if (err) {
+          resolve({
+            ok: false,
+            status: "error",
+            detail: err.message || "nc -z connect failed",
+          });
+          return;
+        }
+        resolve({
+          ok: true,
+          status: "ok",
+          detail: "TCP " + port + " reachable (via nc)",
+        });
+      }
+    );
+  });
+}
+
+function probeAirPlayViaNc(host, port) {
   return new Promise((resolve) => {
     const start = Date.now();
-    if (!AIRPLAY_PROBE_HOST) {
-      resolve({ ok: false, status: "disabled", detail: "airplay_probe_host not configured" });
-      return;
+    let done = false;
+    let stdout = "";
+
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      resolve({ ...result, latency_ms: Date.now() - start });
+    };
+
+    const child = execFile(
+      NC_BIN,
+      ["-w", "2", String(host), String(port)],
+      { timeout: 2500, maxBuffer: 65536 },
+      (err, out) => {
+        if (done) return;
+        const body = String(out || stdout || "");
+        const firstLine = (body.split(/\r?\n/)[0] || "").trim();
+
+        if (/RTSP\/1\.0\s+200\b/i.test(body) || /\b200\b/.test(firstLine)) {
+          finish({ ok: true, status: "ok", detail: "RTSP 200 OK (via nc)" });
+          return;
+        }
+
+        if (body.trim() && /^RTSP\/1\.0/i.test(firstLine)) {
+          finish({ ok: false, status: "error", detail: firstLine + " (via nc)" });
+          return;
+        }
+
+        // Connected but empty/non-RTSP body: confirm TCP reachability with nc -z.
+        // If the RTSP attempt never connected, -z will fail the same way.
+        probeAirPlayViaNcConnect(host, port).then((connectResult) => {
+          if (!connectResult.ok && err && err.message) {
+            finish({
+              ok: false,
+              status: "error",
+              detail: err.message,
+            });
+            return;
+          }
+          finish(connectResult);
+        });
+      }
+    );
+
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString("utf8");
+    });
+
+    child.on("error", (err) => {
+      finish({ ok: false, status: "error", detail: err.message });
+    });
+
+    try {
+      child.stdin.write(AIRPLAY_RTSP_INFO_REQUEST);
+      child.stdin.end();
+    } catch (err) {
+      finish({ ok: false, status: "error", detail: err.message });
     }
-    const sock = net.createConnection({ host: AIRPLAY_PROBE_HOST, port: AIRPLAY_PROBE_PORT });
+  });
+}
+
+function probeAirPlayDirect(host, port) {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const sock = net.createConnection({ host, port });
     let done = false;
     let buf = "";
 
@@ -850,9 +948,7 @@ function probeAirPlayReceiver() {
     }, 1500);
 
     sock.on("connect", () => {
-      sock.write(
-        "GET /info RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: SyncRoomUI/1.0\r\n\r\n"
-      );
+      sock.write(AIRPLAY_RTSP_INFO_REQUEST);
     });
 
     sock.on("data", (chunk) => {
@@ -865,9 +961,35 @@ function probeAirPlayReceiver() {
     });
 
     sock.on("error", (err) => {
+      if (isLocalNetworkPrivacyError(err)) {
+        finish({
+          ok: false,
+          status: "error",
+          detail: err.message,
+          privacyBlocked: true,
+          code: err.code,
+        });
+        return;
+      }
       finish({ ok: false, status: "error", detail: err.message });
     });
   });
+}
+
+async function probeAirPlayReceiver(host = AIRPLAY_PROBE_HOST, port = AIRPLAY_PROBE_PORT) {
+  const start = Date.now();
+  if (!host) {
+    return { ok: false, status: "disabled", detail: "airplay_probe_host not configured" };
+  }
+
+  const direct = await probeAirPlayDirect(host, port);
+  if (direct.privacyBlocked) {
+    const viaNc = await probeAirPlayViaNc(host, port);
+    return { ...viaNc, latency_ms: Date.now() - start };
+  }
+
+  const { privacyBlocked, code, ...result } = direct;
+  return result;
 }
 
 async function getHealthReport() {
@@ -1244,5 +1366,21 @@ async function main() {
   });
 }
 
-main();
+const isDirectRun =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectRun) {
+  main();
+}
+
+export {
+  isLocalNetworkPrivacyError,
+  probeAirPlayViaNc,
+  probeAirPlayViaNcConnect,
+  probeAirPlayDirect,
+  probeAirPlayReceiver,
+  AIRPLAY_RTSP_INFO_REQUEST,
+  NC_BIN,
+};
 
