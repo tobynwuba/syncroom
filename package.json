@@ -1,6 +1,6 @@
 {
   "private": true,
   "scripts": {
-    "test": "node ui/tests/test-airplay-probe.mjs && node ui/tests/test-artwork.mjs && node ui/tests/test-sync-health.mjs"
+    "test": "node ui/tests/test-airplay-probe.mjs && node ui/tests/test-artwork.mjs && node ui/tests/test-sync-health.mjs && node ui/tests/test-asset-cache-bust.mjs"
   }
 }

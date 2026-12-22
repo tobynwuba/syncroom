@@ -92,6 +92,10 @@ body.rooms-sheet-open {
   }
 
   .app-shell {
+    display: flex;
+    flex-direction: column;
+    min-height: 100vh;
+    min-height: 100dvh;
     padding: calc(10px + env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom));
   }
 }
@@ -599,11 +603,16 @@ body.rooms-sheet-open {
 
 @media (max-width: 879px) {
   .main-grid {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
     gap: 8px;
   }
 
   .hero-card.card,
   .hero-card {
+    flex: 1 1 auto;
+    justify-content: space-evenly;
     gap: 18px;
     padding: 8px 4px 4px;
     background: transparent;
@@ -793,6 +802,19 @@ body.rooms-sheet-open {
 
   .rooms-sheet .zones-col .card {
     padding: 16px;
+  }
+}
+
+/* Home Screen PWA / tall phones: use the extra viewport height so Now Playing
+   doesn't sit pinned at the top with a dead zone below the transport. */
+@media (max-width: 879px) and (display-mode: standalone),
+       (max-width: 879px) and (min-height: 740px) {
+  .app-shell {
+    padding-bottom: calc(28px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .art-frame {
+    max-width: min(88vw, 390px);
   }
 }
 
