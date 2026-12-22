@@ -1,0 +1,29 @@
+# Local configuration
+ui/config.json
+
+# Build output
+macos/build/
+
+# Logs and runtime files
+*.log
+*.pipe
+*.pid
+
+# Calibration audio and phone recordings
+*.wav
+*.m4a
+
+# Spotify Soloist binary, data and cache must never be committed
+soloist
+soloist.prev
+soloist_release_*.tar.gz
+**/soloist/data/
+**/soloist/cache/
+
+# Python
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+._*

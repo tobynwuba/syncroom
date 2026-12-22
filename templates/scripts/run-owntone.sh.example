@@ -1,0 +1,11 @@
+#!/bin/zsh
+# Run OwnTone in the foreground under launchd (LaunchAgent com.YOUR_USER.owntone).
+# Wait for the PulseAudio socket so the local aux output registers at startup.
+set -u
+PREFIX=/Users/YOUR_USER/audio/owntone
+export PATH=/opt/homebrew/bin:$PATH
+for i in {1..30}; do
+  pactl info >/dev/null 2>&1 && break
+  sleep 1
+done
+exec "$PREFIX/sbin/owntone" -f -c "$PREFIX/etc/owntone.conf" -P "$PREFIX/var/run/owntone.pid"

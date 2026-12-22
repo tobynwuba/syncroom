@@ -1,0 +1,18 @@
+#!/bin/zsh
+# LaunchAgent wrapper for Spotify Soloist (com.YOUR_USER.soloist).
+# --audio-device takes a CoreAudio device UID; BlackHole2ch_UID is "BlackHole 2ch".
+# Volume is controlled in OwnTone per speaker, so Soloist
+# should not attenuate the PCM it writes into BlackHole.
+# --initial-volume 100 keeps the first run at unity for the same reason.
+# --ws 127.0.0.1:8081: local WebSocket API (Now Playing + transport) for the UI.
+# --volume-normalization off: keep Spotify dynamics, no loudness processing.
+set -u
+S=/Users/YOUR_USER/audio/soloist
+exec "${S}/bin/soloist" \
+  --device-name "SyncRoom" \
+  --data-dir "${S}/data" \
+  --cache-dir "${S}/cache" \
+  --audio-device BlackHole2ch_UID \
+  --initial-volume 100 \
+  --ws 127.0.0.1:8081 \
+  --volume-normalization off

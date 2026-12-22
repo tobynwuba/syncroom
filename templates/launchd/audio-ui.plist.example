@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.YOUR_USER.audio-ui</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/node</string>
+		<string>/Users/YOUR_USER/audio/ui/server.mjs</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/Users/YOUR_USER/audio/ui</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>PORT</key>
+		<string>8080</string>
+		<key>HOST</key>
+		<string>0.0.0.0</string>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>/Users/YOUR_USER/audio/ui/audio-ui.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/YOUR_USER/audio/ui/audio-ui.log</string>
+</dict>
+</plist>
+

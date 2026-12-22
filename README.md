@@ -1,1 +1,176 @@
 # syncroom
+
+An open-source multi-room audio stack for macOS on Apple Silicon. It plays Spotify in sync across AirPlay 2 speakers, Chromecast / Google Home speakers and a speaker wired to the Mac's aux output, and gives you a Roon-inspired web app (installable as a PWA) to control it from a phone, tablet or laptop.
+
+I built this for my own flat: KEF LSX II speakers over AirPlay 2, a Google Home speaker in the bedroom over Chromecast, and a wired speaker on the Mac mini's headphone jack. After acoustic calibration the three land within about 6 to 10 ms of each other, which is well below the threshold where you notice a delay between speakers.
+
+## How it works
+
+~~~
+ iPhone Spotify app
+        |  Spotify Connect
+        v
+ Spotify Soloist (official headless Connect client)
+        |  CoreAudio output to BlackHole2ch_UID
+        v
+ BlackHole 2ch virtual loopback, locked to 44.1 kHz
+        |  blackhole-capture (CoreAudio HAL input, float32)
+        v
+ blackhole-to-pipe.py: ffmpeg float32 -> s16le 44.1 kHz stereo, plus a silence gate
+        |  named pipe spotify.pipe
+        v
+ OwnTone 29.4 (pipe input, multi-protocol sync clock)
+        |
+        +--> AirPlay 2      --> Living Room Speakers   (offset_ms 0, reference)
+        +--> PulseAudio     --> Aux Speaker            (offset_ms -6)
+        +--> Chromecast     --> Bedroom Speaker        (offset_ms -155)
+
+ SyncRoom PWA  <-->  ui/server.mjs  <-->  OwnTone REST + WebSocket
+                                      <-->  Soloist WebSocket (Now Playing, transport)
+~~~
+
+- **Spotify Soloist** is Spotify's official headless Spotify Connect client. It appears in the Spotify app as a Connect device and writes the audio to BlackHole.
+- **BlackHole 2ch** is a virtual CoreAudio loopback device. It is pinned to 44.1 kHz so Spotify's native 44.1 kHz stream is never resampled on the way to OwnTone.
+- **blackhole-capture** reads BlackHole through a CoreAudio HAL input AudioUnit. ffmpeg's avfoundation input worked from a shell but failed or hung when started by launchd, which is why this helper exists.
+- **blackhole-to-pipe.py** converts the capture to OwnTone's pipe format and gates the pipe: OwnTone's pipe_autostart starts playback on any data, even silence, so the bridge keeps the pipe closed until sound arrives, keeps it open across gaps between tracks, and closes it after 20 s of silence.
+- **OwnTone** reads the pipe and sends the same audio to every selected output, using per-output offset_ms to line them up.
+- **PulseAudio** drives the local aux output, because OwnTone's local output on macOS goes through PulseAudio.
+- **SyncRoom** (ui/) is a zero-dependency Node.js server and PWA: Now Playing with artwork, room presets, per-speaker toggles and volume, a live signal path with each speaker's offset, and daemon health checks.
+
+## Why not the obvious options
+
+- **Roon** is excellent but does not support Spotify, which is what I mostly listen to.
+- **Airfoil** does multi-output routing on macOS, but it is commercial and closed source. I wanted something open and hackable.
+- **Google Home speaker groups** sync Chromecast speakers, and speakers that support Cast, but a speaker wired to the Mac's aux output cannot join a group.
+- **librespot** was my first open-source plan for Spotify. Spotify is retiring the legacy authentication method librespot relies on, so I moved to Soloist instead.
+
+## Requirements
+
+- An Apple Silicon Mac running macOS, logged in as the user that stays on screen (audio follows the active console user).
+- Xcode Command Line Tools (xcode-select --install) to build the helpers and OwnTone.
+- [Homebrew](https://brew.sh/) packages: ffmpeg, pulseaudio, node, and the build dependencies for OwnTone (including bison and flex).
+- [BlackHole 2ch](https://existential.audio/blackhole/).
+- [OwnTone](https://github.com/owntone/owntone-server) 29.4, built from source with --enable-chromecast --with-pulseaudio and [libinotify-kqueue](https://github.com/libinotify-kqueue/libinotify-kqueue).
+- [Spotify Soloist](https://developer.spotify.com/) and a Soloist API key from Spotify. Soloist is not included here.
+- For calibration: Python 3 with numpy, and ffmpeg.
+
+## Quickstart
+
+The layout assumed by the templates is:
+
+~~~
+~/audio/
+  owntone/        OwnTone prefix (bin, etc, media, sbin, var), helpers in bin/
+  soloist/        Soloist binary, data, cache, logs
+  ui/             SyncRoom server and PWA
+~~~
+
+1. **Install BlackHole 2ch** and set it to 44.1 kHz: blackhole-rate 44100.
+2. **Build OwnTone 29.4** into ~/audio/owntone, applying the patch in patches/ first (see below).
+3. **Build the helpers**: cd macos && make install puts blackhole-capture, coreaudio-id, blackhole-rate and blackhole-to-pipe.py in ~/audio/owntone/bin.
+4. **Create the pipe**: mkfifo ~/audio/owntone/media/spotify.pipe.
+5. **Install Soloist** into ~/audio/soloist/bin from Spotify's official download, following Spotify's instructions for the API key.
+6. **Copy the templates**, replacing YOUR_USER with your macOS user name:
+   - templates/owntone.conf.example to ~/audio/owntone/etc/owntone.conf, with your speaker names and offsets.
+   - templates/start-soloist.sh.example to ~/audio/soloist/bin/start-soloist.sh.
+   - templates/scripts/*.example to ~/audio/owntone/bin/ (drop the .example suffix).
+   - templates/launchd/*.plist.example to ~/Library/LaunchAgents/ as com.$USER.<name>.plist.
+   - macos/update-soloist.sh to ~/audio/soloist/bin/.
+7. **Copy ui/** to ~/audio/ui, then copy ui/config.example.json to ui/config.json and set your OwnTone output names, presets and launchd label.
+8. **Load the LaunchAgents** in order: PulseAudio, OwnTone, the BlackHole bridge, Soloist, the Soloist updater, and the UI.
+
+   ~~~
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.$USER.pulseaudio.plist
+   ~~~
+
+9. Open http://<mac-address>:8080 and add it to your home screen to install the PWA.
+10. Calibrate the offsets (see below).
+
+## macOS gotchas
+
+These are the problems that cost me the most time.
+
+**PulseAudio crashes with module-coreaudio-detect.** On my Mac, PulseAudio 17.0 aborted on a nameless virtual CoreAudio device. templates/scripts/start-pulseaudio.sh.example starts PulseAudio with -n (no default configuration) and loads only module-native-protocol-unix and one module-coreaudio-device.
+
+**CoreAudio object_id values change.** PulseAudio's module-coreaudio-device takes a numeric object_id, and the id of the headphone output changed across coreaudiod restarts and reboots. coreaudio-id resolves the id from the stable device UID (BuiltInHeadphoneOutputDevice) every time PulseAudio starts.
+
+**Microphone permission for blackhole-capture under launchd.** macOS gates every CoreAudio input stream behind the Microphone privacy permission, including virtual loopback devices such as BlackHole, even on a Mac with no microphone. Without it the helper blocks or reads silence. Grant Microphone access to blackhole-capture itself. Because macOS ties the grant to the binary, rebuilding it can reset the permission, so check it again after a rebuild.
+
+**Local Network privacy and UDP 5353 for Soloist.** Soloist opens its own raw UDP 5353 multicast socket for discovery instead of going through mDNSResponder. macOS Local Network privacy (and any application firewall) must allow the soloist binary, otherwise the Connect device does not show up in the Spotify app. Processes inherit Local Network restrictions from the app that launched them, so run the stack as LaunchAgents of the user on screen.
+
+**Audio follows the user on screen.** CoreAudio hardware follows the active console user. Run the audio LaunchAgents as that user.
+
+**OwnTone pulse.c abort when stopping or toggling outputs.** OwnTone 29.4 could abort with SIGABRT inside libpulse's pa_stream_cork, called from pulse_device_flush during playback_stop. A PulseAudio session exists with stream == NULL until the first audio write, and stopping playback or toggling speakers in that window passed NULL to pa_stream_cork. patches/owntone-pulse-null-stream-flush.patch skips the cork and flush when there is no ready stream, still reports completion, and fixes two error paths that returned while holding the mainloop lock. Apply it to the 29.4 source before building:
+
+~~~
+cd owntone-server/src/outputs
+patch -p0 < /path/to/syncroom/patches/owntone-pulse-null-stream-flush.patch
+~~~
+
+**Offsets and unclean shutdowns.** Offsets changed in OwnTone's web UI are only saved on a clean shutdown, so a crash loses them. Put your calibrated offset_ms values in owntone.conf, and update the file if you change them later.
+
+**Stale PulseAudio state.** If PulseAudio restarts while OwnTone is running, OwnTone's PulseAudio output can get stuck until OwnTone is restarted (launchctl kickstart -k gui/$(id -u)/com.$USER.owntone). run-owntone.sh waits for the PulseAudio socket at startup.
+
+**Soloist builds expire after 90 days.** The binary exits with code 10 once it expires; the API key does not expire. macos/update-soloist.sh runs weekly from soloist-updater.plist.example, does nothing until the installed build is 75 days old, then downloads the current release, checks that it is signed by Spotify's Developer ID team, swaps it in atomically and restarts Soloist.
+
+**AirPlay receivers can hang.** After many connect and disconnect cycles, an AirPlay receiver can accept TCP connections but stop answering RTSP GET /info. The UI health check probes this; power-cycling the speaker clears it.
+
+## Acoustic calibration
+
+Delays differ per protocol, so I measured them acoustically rather than by ear.
+
+1. Generate the test track and copy it into OwnTone's library folder, then let OwnTone scan it:
+
+   ~~~
+   python3 calibration/generate-click-sync.py click-sync.wav
+   ~~~
+
+   It is 30 s of 44.1 kHz 16-bit stereo audio with a 5 ms, 2 kHz Hann-windowed click every 1.000 s.
+
+2. Enable two speakers, play the track, and record about 30 s on a phone placed where you normally listen.
+
+3. Measure the recording:
+
+   ~~~
+   python3 calibration/measure-sync.py recording.m4a --trace
+   ~~~
+
+   The tool decodes the recording with ffmpeg, correlates it with the click (matched filter), folds the envelope modulo 1.000 s, takes the median across all cycles to reject background noise, and lists the peaks in ms relative to the strongest peak.
+
+4. Room reflections also produce peaks, often 5 to 40 ms after the direct sound. To tell them apart, change one speaker's offset_ms by a known amount (for example -20 ms), record again, and compare:
+
+   ~~~
+   python3 calibration/measure-sync.py before.m4a --compare after.m4a
+   ~~~
+
+   The tool aligns the two folded envelopes by cross-correlation and marks peaks that stayed in place and peaks that appear in only one recording. Peaks that stay put are reflections or the reference speaker; the peaks that changed belong to the speaker you adjusted. Keep the phone in the same place for both recordings.
+
+5. Set each speaker's offset_ms in owntone.conf so its arrival lines up with the reference speaker, then verify with all speakers playing.
+
+My results: the aux speaker was 6 ms behind the AirPlay 2 speakers, so offset_ms = -6; the Chromecast speaker was 154 ms behind, so offset_ms = -155. Your numbers will differ.
+
+## Repository layout
+
+~~~
+ui/             SyncRoom server (server.mjs), PWA assets, config.example.json
+macos/          blackhole-capture, coreaudio-id, blackhole-rate, blackhole-to-pipe.py,
+                update-soloist.sh, Makefile and build.sh
+calibration/    generate-click-sync.py, measure-sync.py
+patches/        OwnTone 29.4 pulse.c NULL-stream flush fix
+templates/      owntone.conf, Soloist start script, helper scripts and LaunchAgent plists
+~~~
+
+## Credits
+
+This project builds on the work of others:
+
+- [OwnTone](https://github.com/owntone/owntone-server) by the OwnTone contributors, the multi-protocol sync engine (AirPlay 2, Chromecast and local output). OwnTone is licensed under GPLv2 or later. This repository only contains a small patch against its source and does not bundle OwnTone binaries.
+- [BlackHole](https://existential.audio/blackhole/) by Existential Audio, the virtual loopback audio device.
+- Spotify Soloist, Spotify's headless Spotify Connect client. Soloist is proprietary and is not included in this repository; download it from Spotify.
+- [PulseAudio](https://www.freedesktop.org/wiki/Software/PulseAudio/), used for the local aux output.
+- [FFmpeg](https://ffmpeg.org/), used for format conversion in the bridge and for decoding recordings in the calibration tools.
+- [libinotify-kqueue](https://github.com/libinotify-kqueue/libinotify-kqueue), which provides inotify on macOS for OwnTone's library watcher.
+
+## License
+
+The code in this repository is released under the [MIT License](LICENSE). The OwnTone patch in patches/ is a modification of OwnTone source code and remains under OwnTone's GPLv2-or-later license.

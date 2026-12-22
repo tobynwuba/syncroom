@@ -1,0 +1,21 @@
+#!/bin/zsh
+# Start PulseAudio in the foreground for launchd, bound only to the Mac mini
+# headphone/aux jack. Auto-detect (module-coreaudio-detect) aborts on a nameless
+# CoreAudio device, so we skip the default config (-n) and load one device.
+# CoreAudio object ids change across coreaudiod restarts/reboots, so resolve the
+# id from the stable UID every time.
+set -u
+BIN=/Users/YOUR_USER/audio/owntone/bin
+AUX_UID=BuiltInHeadphoneOutputDevice
+AUX_ID=""
+for i in {1..30}; do
+  AUX_ID=$("$BIN/coreaudio-id" "$AUX_UID") && break
+  AUX_ID=""
+  sleep 2
+done
+if [[ -z "$AUX_ID" ]]; then
+  echo "$(date '+%F %T') aux device $AUX_UID not found; retrying via launchd" >&2
+  exit 1
+fi
+echo "$(date '+%F %T') starting PulseAudio, aux $AUX_UID object_id=$AUX_ID"
+exec /opt/homebrew/bin/pulseaudio -n --daemonize=no --exit-idle-time=-1 --log-target=stderr   --load="module-native-protocol-unix"   --load="module-coreaudio-device object_id=$AUX_ID record=0 playback=1"
