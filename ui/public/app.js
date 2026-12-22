@@ -63,6 +63,7 @@ function renderState(st) {
   renderPresets(st);
   renderMasterVolume(st);
   renderSpeakers(st);
+  renderRoomsBar(st);
   renderSignalPath(st);
   if (!$("diag-drawer").classList.contains("hidden")) {
     renderOffsets(st);
@@ -103,13 +104,19 @@ async function runResync(btn) {
 
 function renderTopbar(st) {
   const statusEl = $("connection-status");
+  const wsDot = $("ws-status-dot");
+  let wsClass = "connecting";
   if (!st.owntone?.connected) {
     statusEl.textContent = "OwnTone disconnected";
+    wsClass = "offline";
   } else if (st.spotify?.connected) {
     statusEl.textContent = "OwnTone + Spotify WS Live";
+    wsClass = "live";
   } else {
     statusEl.textContent = "OwnTone Live · Spotify WS Standby";
+    wsClass = "standby";
   }
+  if (wsDot) wsDot.className = "ws-status-dot " + wsClass;
 
   const q = st.signalPath?.quality || "idle";
   $("signal-dot").className = "signal-dot " + q;
@@ -119,6 +126,28 @@ function renderTopbar(st) {
   const rate = ((st.signalPath?.sample_rate_hz || 44100) / 1000).toFixed(1) + " kHz";
   $("hero-signal-text").textContent = q === "bit-clean" ? "44.1 kHz · Clean" : rate;
   $("signal-label").textContent = q === "bit-clean" ? "Bit-Clean" : q === "resampled" ? "Resampled" : "Signal Path";
+}
+
+function speakerLabel(count) {
+  if (count === 1) return "1 speaker";
+  return count + " speakers";
+}
+
+function renderRoomsBar(st) {
+  const el = $("rooms-bar-summary");
+  if (!el) return;
+  const outputs = st.outputs || [];
+  const active = outputs.filter((o) => o.selected).length;
+  const vol =
+    draggingKey === "master-vol"
+      ? Number($("master-vol-slider").value)
+      : (st.player?.volume ?? 0);
+  let presetLabel = "Custom";
+  if (st.activePreset) {
+    const match = (st.presets || []).find((p) => p.id === st.activePreset);
+    presetLabel = match?.label || st.activePreset;
+  }
+  el.textContent = presetLabel + " · " + speakerLabel(active) + " · " + vol + "%";
 }
 
 function renderHero(st) {
@@ -432,6 +461,7 @@ $("master-vol-slider").addEventListener("pointercancel", () => { draggingKey = n
 $("master-vol-slider").addEventListener("input", (e) => {
   const v = Number(e.target.value);
   $("master-vol-val").textContent = v + "%";
+  if (currentState) renderRoomsBar(currentState);
   pushMasterVol(v);
 });
 
@@ -484,7 +514,99 @@ $("signal-modal").addEventListener("click", (e) => {
   if (e.target === $("signal-modal")) closeSignalModal();
 });
 
-// Diagnostics drawer
+// Rooms & Speakers bottom sheet (mobile)
+const roomsSheet = $("rooms-sheet");
+const roomsSheetPanel = roomsSheet?.querySelector(".rooms-sheet-panel");
+const roomsBar = $("rooms-bar");
+let roomsSheetDrag = null;
+
+function isMobileViewport() {
+  return window.matchMedia("(max-width: 879px)").matches;
+}
+
+function openRoomsSheet() {
+  if (!roomsSheet || !isMobileViewport()) return;
+  roomsSheet.classList.add("open");
+  roomsSheet.setAttribute("aria-hidden", "false");
+  document.body.classList.add("rooms-sheet-open");
+  if (roomsBar) roomsBar.setAttribute("aria-expanded", "true");
+  if (roomsSheetPanel) {
+    roomsSheetPanel.style.transform = "";
+    roomsSheetPanel.setAttribute("role", "dialog");
+    roomsSheetPanel.setAttribute("aria-modal", "true");
+  }
+}
+
+function closeRoomsSheet() {
+  if (!roomsSheet) return;
+  roomsSheet.classList.remove("open");
+  roomsSheet.setAttribute("aria-hidden", "true");
+  document.body.classList.remove("rooms-sheet-open");
+  if (roomsBar) roomsBar.setAttribute("aria-expanded", "false");
+  if (roomsSheetPanel) {
+    roomsSheetPanel.classList.remove("dragging");
+    roomsSheetPanel.style.transform = "";
+    roomsSheetPanel.removeAttribute("role");
+    roomsSheetPanel.removeAttribute("aria-modal");
+  }
+  roomsSheetDrag = null;
+}
+
+if (roomsBar) {
+  roomsBar.addEventListener("click", openRoomsSheet);
+}
+$("close-rooms-sheet")?.addEventListener("click", closeRoomsSheet);
+$("rooms-sheet-backdrop")?.addEventListener("click", closeRoomsSheet);
+
+function onRoomsSheetPointerDown(e) {
+  if (!roomsSheet?.classList.contains("open") || !roomsSheetPanel) return;
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+  roomsSheetDrag = {
+    startY: e.clientY,
+    lastY: e.clientY,
+    moved: false,
+  };
+  roomsSheetPanel.classList.add("dragging");
+  try {
+    e.currentTarget.setPointerCapture(e.pointerId);
+  } catch {}
+}
+
+function onRoomsSheetPointerMove(e) {
+  if (!roomsSheetDrag || !roomsSheetPanel) return;
+  const dy = Math.max(0, e.clientY - roomsSheetDrag.startY);
+  roomsSheetDrag.lastY = e.clientY;
+  if (dy > 4) roomsSheetDrag.moved = true;
+  roomsSheetPanel.style.transform = "translateY(" + dy + "px)";
+}
+
+function onRoomsSheetPointerUp(e) {
+  if (!roomsSheetDrag || !roomsSheetPanel) return;
+  const dy = Math.max(0, e.clientY - roomsSheetDrag.startY);
+  const shouldClose = dy > 110 || (roomsSheetDrag.moved && dy > 56);
+  roomsSheetPanel.classList.remove("dragging");
+  roomsSheetDrag = null;
+  if (shouldClose) {
+    closeRoomsSheet();
+  } else {
+    roomsSheetPanel.style.transform = "";
+  }
+}
+
+const sheetHandle = $("rooms-sheet-handle");
+const sheetHead = roomsSheet?.querySelector(".rooms-sheet-head");
+for (const el of [sheetHandle, sheetHead].filter(Boolean)) {
+  el.addEventListener("pointerdown", onRoomsSheetPointerDown);
+  el.addEventListener("pointermove", onRoomsSheetPointerMove);
+  el.addEventListener("pointerup", onRoomsSheetPointerUp);
+  el.addEventListener("pointercancel", onRoomsSheetPointerUp);
+}
+
+window.addEventListener("resize", () => {
+  if (!isMobileViewport()) closeRoomsSheet();
+});
+
+// Settings & System drawer
 const openDrawer = () => {
   $("diag-drawer").classList.remove("hidden");
   if (currentState) renderOffsets(currentState);
@@ -522,6 +644,7 @@ $("restart-owntone-btn").addEventListener("click", async () => {
 
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
+    closeRoomsSheet();
     closeSignalModal();
     closeDrawer();
   } else if (e.code === "Space" && e.target === document.body) {
@@ -547,6 +670,8 @@ function connectSSE() {
   });
   eventSource.onerror = () => {
     $("connection-status").textContent = "Reconnecting...";
+    const wsDot = $("ws-status-dot");
+    if (wsDot) wsDot.className = "ws-status-dot connecting";
   };
 }
 
