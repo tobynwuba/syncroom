@@ -2,6 +2,39 @@ import { execFile } from "node:child_process";
 import { SimpleWS } from "./simple-ws.mjs";
 import { LogTailer, isUnderrunLogLine, buildSyncHealthSnapshot } from "./sync-health.mjs";
 
+/**
+ * OwnTone logs this when an AirPlay speaker (for example the KEF LSX II) marks
+ * itself busy or sets prevent-playback and no output session is left. OwnTone
+ * then pauses playback without closing the Spotify pipe input, so it stops
+ * reading spotify.pipe while the bridge keeps the write end open. The unread
+ * pipe fills, the bridge blocks, and capture backs up, which is heard as
+ * crackling when playback resumes.
+ */
+const SPEAKER_BUSY_SUSPEND_RE = /player: Suspending playback, speaker \(id=\d+\) set 'busy' or 'prevent-playback' flag/;
+
+export function isSpeakerBusySuspendLine(line) {
+  if (!line || typeof line !== "string") return false;
+  return SPEAKER_BUSY_SUSPEND_RE.test(line);
+}
+
+export const BUSY_SUSPEND_STOP_COOLDOWN_MS = 15000;
+
+/**
+ * Decide whether a busy-suspend log line should stop the OwnTone pipe session.
+ * Stops at most once per cooldown window and never while a stop is in flight,
+ * so repeated busy flags cannot cause a stop loop.
+ */
+export function shouldStopAfterBusySuspend({
+  now,
+  lastStopAt = 0,
+  inFlight = false,
+  cooldownMs = BUSY_SUSPEND_STOP_COOLDOWN_MS,
+} = {}) {
+  if (inFlight) return false;
+  if (lastStopAt && now - lastStopAt < cooldownMs) return false;
+  return true;
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -209,10 +242,43 @@ export function createOwntoneClient({
     broadcastState();
   }
 
+  // Speaker busy / prevent-playback suspend: stop the pipe session so OwnTone
+  // closes and releases spotify.pipe instead of leaving it open and unread.
+  // The bridge then sees the closed pipe, and pipe_autostart begins a clean
+  // session the next time the bridge writes audio.
+  let busyStopInFlight = false;
+  let lastBusyStopAt = 0;
+
+  async function handleSpeakerBusySuspend(line) {
+    const now = Date.now();
+    if (!shouldStopAfterBusySuspend({ now, lastStopAt: lastBusyStopAt, inFlight: busyStopInFlight })) {
+      return false;
+    }
+    busyStopInFlight = true;
+    lastBusyStopAt = now;
+    idleController.markActionStart();
+    try {
+      log(
+        "[BusySuspend] Speaker set busy/prevent-playback and OwnTone suspended playback; stopping OwnTone pipe session so spotify.pipe is released: " +
+          String(line).slice(0, 200)
+      );
+      await owntoneFetch("/api/player/stop", { method: "PUT" });
+      await refreshOwnTone(false);
+      return true;
+    } catch (err) {
+      log("[BusySuspend] Failed to stop OwnTone pipe session:", err.message);
+      return false;
+    } finally {
+      idleController.markActionDone();
+      busyStopInFlight = false;
+    }
+  }
+
   const logTailer = new LogTailer(owntoneLogPath, {
     startAtEof: true,
     onLine: (line) => {
       if (isUnderrunLogLine(line)) noteUnderrun(line);
+      if (isSpeakerBusySuspendLine(line)) handleSpeakerBusySuspend(line);
     },
   });
 
@@ -295,6 +361,7 @@ export function createOwntoneClient({
     pollOwntoneLog,
     logTailer,
     checkBlackHoleSampleRate,
+    handleSpeakerBusySuspend,
     currentQueueItem,
     isPipeItem,
     queueHasPipe,

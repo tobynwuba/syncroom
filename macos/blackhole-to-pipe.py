@@ -77,6 +77,10 @@ CHUNK = int(RATE * CHUNK_S) * CH * WIDTH
 THRESHOLD = int(os.environ.get("BRIDGE_THRESHOLD", "8"))      # peak abs sample, of 32767
 HOLD_S = float(os.environ.get("BRIDGE_HOLD_S", "20"))          # silence before closing pipe
 PREROLL_CHUNKS = int(0.5 / CHUNK_S)                             # audio kept before onset
+FRAME = CH * WIDTH                                                 # stereo s16le frame
+STALL_S = float(os.environ.get("BRIDGE_STALL_S", "0.5"))            # pipe full with no progress before dropping
+REOPEN_COOLDOWN_S = float(os.environ.get("BRIDGE_REOPEN_COOLDOWN_S", "1.0"))  # wait before reopening after a stall
+DROP_LOG_EVERY_S = 5.0                                             # rate limit for the dropping-audio log line
 CONTROL_POLL_S = 0.25
 
 
@@ -150,29 +154,85 @@ def default_status(**extra):
 
 
 class PipeWriter:
-    def __init__(self):
+    """Writes PCM to OwnTone's pipe without ever blocking the capture path for long.
+
+    If OwnTone stops reading (for example after a speaker marks itself busy and
+    OwnTone suspends playback without closing the pipe), the FIFO fills and a
+    blocking writer would stall ffmpeg and blackhole-capture behind it. Instead,
+    when the pipe makes no progress for STALL_S seconds, the writer closes its end,
+    drops audio in whole frames, and keeps the caller draining ffmpeg. It refuses
+    to reopen for REOPEN_COOLDOWN_S, then opens again once OwnTone is reading.
+
+    Writes are kept frame-aligned: a trailing partial frame is carried over to the
+    next write, and anything left unwritten when the pipe is closed is discarded
+    together with that pipe session.
+    """
+
+    def __init__(self, stall_s=None, reopen_cooldown_s=None, clock=time.monotonic):
         self.fd = None
+        self.stall_s = STALL_S if stall_s is None else stall_s
+        self.reopen_cooldown_s = REOPEN_COOLDOWN_S if reopen_cooldown_s is None else reopen_cooldown_s
+        self.clock = clock
+        self.carry = b""          # trailing bytes that do not fill a whole frame
+        self.reopen_after = 0.0  # monotonic time before which open() is refused
+        self.last_drop_log = None
+        self.dropped_bytes = 0   # bytes dropped since the last drop log line
+        self.stall_drops = 0     # number of stall events
 
     @property
     def is_open(self):
         return self.fd is not None
 
     def open(self):
+        if self.clock() < self.reopen_after:
+            return False
         try:
             self.fd = os.open(PIPE, os.O_WRONLY | os.O_NONBLOCK)
+            self.carry = b""
             return True
         except OSError as e:
             if e.errno != errno.ENXIO:  # ENXIO: no reader (OwnTone not watching yet)
                 log(f"open {PIPE} failed: {e}")
             return False
 
+    def _log_drop(self, nbytes):
+        self.dropped_bytes += nbytes
+        now = self.clock()
+        if self.last_drop_log is None or now - self.last_drop_log >= DROP_LOG_EVERY_S:
+            log(f"OwnTone not reading pipe; dropping audio ({self.dropped_bytes} bytes dropped)")
+            self.last_drop_log = now
+            self.dropped_bytes = 0
+
+    def _stall(self, unwritten):
+        self.stall_drops += 1
+        self._log_drop(unwritten + len(self.carry))
+        self.close()
+        self.reopen_after = self.clock() + self.reopen_cooldown_s
+
     def write(self, data):
-        view = memoryview(data)
+        """Write data. Returns False if the pipe was closed (reader gone or stalled)."""
+        if self.fd is None:
+            return False
+        buf = self.carry + bytes(data)
+        whole = len(buf) - (len(buf) % FRAME)
+        self.carry = buf[whole:]
+        view = memoryview(buf)[:whole]
+        stalled_since = None
         while view:
             try:
                 n = os.write(self.fd, view)
+                if n <= 0:
+                    self._stall(len(view))
+                    return False
                 view = view[n:]
+                stalled_since = None  # progress: OwnTone is reading
             except BlockingIOError:
+                now = self.clock()
+                if stalled_since is None:
+                    stalled_since = now
+                elif now - stalled_since >= self.stall_s:
+                    self._stall(len(view))
+                    return False
                 time.sleep(0.005)  # pipe buffer full: OwnTone paces us
             except BrokenPipeError:
                 log("OwnTone closed its end of the pipe")
@@ -184,6 +244,7 @@ class PipeWriter:
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None
+        self.carry = b""
 
 
 class KaraokeBridge:
