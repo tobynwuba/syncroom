@@ -9,12 +9,23 @@
 // loopbacks included, behind the Microphone privacy permission. Grant Microphone
 // access to this binary (it is launched directly by launchd).
 //
+// The real-time input callback never writes to stdout itself. If the reader
+// (ffmpeg, and behind it OwnTone's pipe) stops draining, a blocking write() in
+// the callback would stall CoreAudio and drop captured audio, which is heard as
+// crackling once the flow resumes. Instead the callback copies whole frames into
+// a lock-free single-producer/single-consumer ring buffer, and a dedicated
+// writer thread drains that ring buffer to stdout. If the ring buffer fills up,
+// the callback drops whole frames and keeps returning immediately.
+//
 // Usage: blackhole-capture [device-uid]   (default: BlackHole2ch_UID)
 import AudioToolbox
 import CoreAudio
 import Foundation
+import Synchronization
 
 func fail(_ m: String, _ s: OSStatus = 0) -> Never { FileHandle.standardError.write("bhcap: \(m) (\(s))\n".data(using: .utf8)!); exit(1) }
+func note(_ m: String) { FileHandle.standardError.write("bhcap: \(m)\n".data(using: .utf8)!) }
+
 let targetUID = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "BlackHole2ch_UID"
 var t = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslateUIDToDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
 var uid = targetUID as CFString
@@ -49,29 +60,128 @@ if s != noErr {
 }
 if s != noErr { fail("set format", s) }
 let bytesPerFrame = Int(fmt.mBytesPerFrame)
+if bytesPerFrame <= 0 { fail("unexpected bytes per frame \(bytesPerFrame)") }
 var maxFrames: UInt32 = 4096
 s = AudioUnitSetProperty(au, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maxFrames, 4)
 FileHandle.standardError.write("bhcap: set max frames \(s)\n".data(using: .utf8)!)
 FileHandle.standardError.write("bhcap: client format \(fmt.mSampleRate) Hz, \(fmt.mChannelsPerFrame) ch, \(fmt.mBitsPerChannel) bit, flags \(fmt.mFormatFlags), \(bytesPerFrame) bytes/frame\n".data(using: .utf8)!)
 
+// Lock-free SPSC ring buffer. Only the CoreAudio callback advances `head`, and
+// only the writer thread advances `tail`. Counters are monotonically increasing
+// byte counts; the position in the buffer is counter % capacity.
+final class FrameRing {
+  let capacity: Int
+  let frameBytes: Int
+  let storage: UnsafeMutableRawPointer
+  let head = Atomic<Int>(0)
+  let tail = Atomic<Int>(0)
+  let droppedBytes = Atomic<Int>(0)
+
+  init(capacityBytes: Int, frameBytes: Int) {
+    self.frameBytes = frameBytes
+    self.capacity = max(frameBytes, (capacityBytes / frameBytes) * frameBytes)
+    self.storage = UnsafeMutableRawPointer.allocate(byteCount: self.capacity, alignment: 16)
+  }
+
+  // Producer side (CoreAudio callback). Never blocks.
+  func push(_ src: UnsafeRawPointer, byteCount: Int) {
+    let bytes = (byteCount / frameBytes) * frameBytes  // whole frames only
+    if bytes <= 0 { return }
+    let h = head.load(ordering: .relaxed)
+    let t = tail.load(ordering: .acquiring)
+    let free = capacity - (h - t)
+    var n = bytes
+    if n > free { n = (max(0, free) / frameBytes) * frameBytes }
+    if n < bytes { droppedBytes.wrappingAdd(bytes - n, ordering: .relaxed) }
+    if n <= 0 { return }
+    let start = h % capacity
+    let first = min(n, capacity - start)
+    memcpy(storage + start, src, first)
+    if n > first { memcpy(storage, src + first, n - first) }
+    head.store(h + n, ordering: .releasing)
+  }
+
+  // Consumer side (writer thread). Returns bytes copied into dst.
+  func pop(into dst: UnsafeMutableRawPointer, maxBytes: Int) -> Int {
+    let t = tail.load(ordering: .relaxed)
+    let h = head.load(ordering: .acquiring)
+    let n = min(h - t, (maxBytes / frameBytes) * frameBytes)
+    if n <= 0 { return 0 }
+    let start = t % capacity
+    let first = min(n, capacity - start)
+    memcpy(dst, storage + start, first)
+    if n > first { memcpy(dst + first, storage, n - first) }
+    return n
+  }
+
+  func consume(_ n: Int) {
+    let t = tail.load(ordering: .relaxed)
+    tail.store(t + n, ordering: .releasing)
+  }
+
+  func available() -> Int {
+    head.load(ordering: .acquiring) - tail.load(ordering: .relaxed)
+  }
+}
+
+// ~4 s of stereo float32 at 44.1 kHz: absorbs short scheduling hiccups without
+// dropping, while bounding the delay added if the reader stalls and recovers.
+let ringSeconds = 4.0
+let ringBytes = Int((fmt.mSampleRate > 0 ? fmt.mSampleRate : 44100.0) * Double(bytesPerFrame) * ringSeconds)
+let ring = FrameRing(capacityBytes: ringBytes, frameBytes: bytesPerFrame)
+let wakeWriter = DispatchSemaphore(value: 0)
+
 let cap: UInt32 = 4096
 let buf = UnsafeMutableRawPointer.allocate(byteCount: Int(cap) * 16, alignment: 16)
 let gABL = AudioBufferList.allocate(maximumBuffers: 1)
-gABL[0] = AudioBuffer(mNumberChannels: 2, mDataByteSize: cap * 16, mData: buf)
+gABL[0] = AudioBuffer(mNumberChannels: fmt.mChannelsPerFrame, mDataByteSize: cap * 16, mData: buf)
 signal(SIGPIPE, SIG_IGN)
+
 let cb: AURenderCallback = { _, flags, ts, bus, frames, _ in
   gABL[0].mDataByteSize = frames * UInt32(bytesPerFrame)
   let r = AudioUnitRender(gAU!, flags, ts, bus, frames, gABL.unsafeMutablePointer)
   if r != noErr { FileHandle.standardError.write("bhcap: render error \(r)\n".data(using: .utf8)!); return r }
-  var p = gABL[0].mData!
-  var left = Int(gABL[0].mDataByteSize)
-  while left > 0 {
-    let n = write(1, p, left)
-    if n <= 0 { if errno == EINTR { continue }; exit(0) }  // reader gone
-    left -= n; p = p + n
+  if let p = gABL[0].mData {
+    ring.push(p, byteCount: Int(gABL[0].mDataByteSize))
+    wakeWriter.signal()
   }
   return noErr
 }
+
+// Writer thread: drains the ring buffer to stdout. It may block in write()
+// when the reader stops draining; the callback keeps running regardless.
+let outChunk = 65536
+let outBuf = UnsafeMutableRawPointer.allocate(byteCount: outChunk, alignment: 16)
+let writer = Thread {
+  var reportedDropped = 0
+  var lastReport = Date()
+  while true {
+    _ = wakeWriter.wait(timeout: .now() + .milliseconds(20))
+    while ring.available() >= bytesPerFrame {
+      let n = ring.pop(into: outBuf, maxBytes: outChunk)
+      if n <= 0 { break }
+      var p = outBuf
+      var left = n
+      while left > 0 {
+        let w = write(1, p, left)
+        if w < 0 && errno == EINTR { continue }
+        if w <= 0 { exit(0) }  // reader gone
+        left -= w; p = p + w
+        ring.consume(w)
+      }
+    }
+    let dropped = ring.droppedBytes.load(ordering: .relaxed)
+    if dropped > reportedDropped && Date().timeIntervalSince(lastReport) >= 5 {
+      note("stdout reader not draining; dropped \(dropped - reportedDropped) bytes (whole frames) since last report")
+      reportedDropped = dropped
+      lastReport = Date()
+    }
+  }
+}
+writer.name = "blackhole-capture-writer"
+writer.qualityOfService = .userInteractive
+writer.start()
+
 var c = AURenderCallbackStruct(inputProc: cb, inputProcRefCon: nil)
 s = AudioUnitSetProperty(au, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0, &c, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
 if s != noErr { fail("set callback", s) }
