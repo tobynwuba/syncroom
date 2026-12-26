@@ -95,6 +95,56 @@
           </div>
         </div>
 
+        <div class="karaoke-block">
+          <button
+            id="karaoke-toggle-btn"
+            class="karaoke-chip"
+            type="button"
+            aria-expanded="false"
+            aria-controls="karaoke-panel"
+            title="Karaoke"
+          >
+            <span class="karaoke-chip-label">Karaoke</span>
+            <span id="karaoke-chip-status" class="karaoke-chip-status mono">Off</span>
+          </button>
+          <div id="karaoke-panel" class="karaoke-panel hidden" role="region" aria-label="Karaoke controls">
+            <div class="karaoke-row">
+              <div class="karaoke-row-label">
+                <span>Karaoke</span>
+                <span id="karaoke-status-text" class="muted mono">Off</span>
+              </div>
+              <label class="switch" aria-label="Toggle Karaoke">
+                <input id="karaoke-enabled" type="checkbox" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+            <div class="karaoke-row karaoke-vocals-row">
+              <div class="karaoke-row-label">
+                <span>Vocals</span>
+                <span id="karaoke-vocals-val" class="mono vol-readout">100%</span>
+              </div>
+              <input
+                id="karaoke-vocals"
+                class="range vol-range"
+                type="range"
+                min="0"
+                max="100"
+                value="100"
+                aria-label="Vocal level"
+              />
+            </div>
+            <div class="karaoke-mode-row" role="group" aria-label="Karaoke quality mode">
+              <button id="karaoke-mode-umx" class="karaoke-mode-btn active" type="button" data-mode="umx">
+                Fast
+              </button>
+              <button id="karaoke-mode-mdx_kara" class="karaoke-mode-btn" type="button" data-mode="mdx_kara">
+                Studio
+              </button>
+            </div>
+            <p id="karaoke-hint" class="karaoke-hint muted hidden"></p>
+          </div>
+        </div>
+
         <div class="transport-row">
           <button id="btn-quality" class="transport-btn transport-side mobile-only" type="button" title="44.1 kHz · Clean — View Signal Path" aria-label="44.1 kHz · Clean — View Signal Path">
             <span id="transport-signal-dot" class="signal-dot idle"></span>

@@ -55,6 +55,7 @@ Layout under --prefix:
   owntone/               OwnTone prefix, helpers, pipe, conf
   soloist/               Soloist binary, data, cache, logs
   ui/                    SyncRoom server and PWA
+  karaoke-venv/          Optional Karaoke runtime (not installed by default)
   syncroom-config.json   UI config (auto-discovered speakers)
 
 Interactive steps:

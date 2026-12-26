@@ -158,6 +158,7 @@ export function createHttpServer({
   buildUnifiedState,
   owntone,
   soloist,
+  karaoke = null,
   config: {
     OWNTONE_BASE,
     OWNTONE_LAUNCHD_LABEL,
@@ -275,6 +276,49 @@ export function createHttpServer({
       if (method === "POST" && pathname === "/api/resync") {
         const result = await owntone.resyncOwnTone();
         return sendJSON(res, result.status || (result.ok ? 200 : 500), result);
+      }
+
+      if (method === "GET" && pathname === "/api/karaoke") {
+        const snap = karaoke ? karaoke.snapshot() : {
+          enabled: false,
+          vocal_level: 100,
+          mode: "umx",
+          status: "unavailable",
+          available: false,
+          error: "Karaoke controller not configured",
+          hint: "Karaoke controller not configured",
+          modes: [],
+        };
+        return sendJSON(res, 200, snap);
+      }
+
+      if (method === "POST" && pathname === "/api/karaoke") {
+        if (!karaoke) {
+          return sendJSON(res, 503, {
+            ok: false,
+            error: "Karaoke controller not configured",
+          });
+        }
+        const body = await readBody(req);
+        const patch = {};
+        if (typeof body.enabled === "boolean") patch.enabled = body.enabled;
+        if (body.vocal_level !== undefined) patch.vocal_level = body.vocal_level;
+        if (body.mode !== undefined) patch.mode = body.mode;
+        if (
+          patch.enabled === undefined &&
+          patch.vocal_level === undefined &&
+          patch.mode === undefined
+        ) {
+          return sendJSON(res, 400, {
+            ok: false,
+            error: "Provide enabled, vocal_level, and/or mode",
+          });
+        }
+        const result = karaoke.apply(patch);
+        return sendJSON(res, result.status || (result.ok ? 200 : 500), {
+          ...result,
+          state: buildUnifiedState(),
+        });
       }
 
       if (method === "POST" && pathname === "/api/actions/restart-owntone") {

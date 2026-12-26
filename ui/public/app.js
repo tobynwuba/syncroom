@@ -60,6 +60,7 @@ function renderState(st) {
   renderTopbar(st);
   renderSlipBanner(st);
   renderHero(st);
+  renderKaraoke(st);
   renderPresets(st);
   renderMasterVolume(st);
   renderSpeakers(st);
@@ -67,6 +68,58 @@ function renderState(st) {
   renderSignalPath(st);
   if (!$("diag-drawer").classList.contains("hidden")) {
     renderOffsets(st);
+  }
+}
+
+function karaokeStatusLabel(k) {
+  if (!k) return "Off";
+  if (!k.available || k.status === "unavailable") return "Unavailable";
+  if (!k.enabled || k.status === "off") return "Off";
+  if (k.status === "loading") return "Loading model…";
+  if (k.status === "error") return "Error";
+  if (k.status === "active") {
+    return "Active · " + (k.latency_label || ("~" + ((k.latency_ms || 0) / 1000).toFixed(1) + "s latency"));
+  }
+  return String(k.status || "Off");
+}
+
+function renderKaraoke(st) {
+  const k = st.karaoke || {};
+  const chip = $("karaoke-toggle-btn");
+  const chipStatus = $("karaoke-chip-status");
+  const enabled = $("karaoke-enabled");
+  const vocals = $("karaoke-vocals");
+  const vocalsVal = $("karaoke-vocals-val");
+  const statusText = $("karaoke-status-text");
+  const hint = $("karaoke-hint");
+  if (!chip || !enabled) return;
+
+  const label = karaokeStatusLabel(k);
+  if (chipStatus) chipStatus.textContent = label;
+  if (statusText) statusText.textContent = label;
+  chip.classList.toggle("active", Boolean(k.enabled && k.status === "active"));
+
+  if (draggingKey !== "karaoke-vocals") {
+    enabled.checked = Boolean(k.enabled);
+    const level = Number.isFinite(Number(k.vocal_level)) ? Number(k.vocal_level) : 100;
+    vocals.value = String(level);
+    vocalsVal.textContent = level + "%";
+  }
+
+  const unavailable = !k.available || k.status === "unavailable";
+  enabled.disabled = unavailable && !k.enabled;
+  vocals.disabled = unavailable || !k.enabled;
+  for (const btn of document.querySelectorAll(".karaoke-mode-btn")) {
+    const mode = btn.dataset.mode;
+    btn.classList.toggle("active", mode === (k.mode || "umx"));
+    const modeMeta = (k.modes || []).find((m) => m.id === mode);
+    btn.disabled = unavailable || (modeMeta && modeMeta.model_ok === false);
+  }
+
+  if (hint) {
+    const showHint = unavailable || k.status === "error";
+    hint.classList.toggle("hidden", !showHint);
+    hint.textContent = showHint ? (k.error || k.hint || "Karaoke runtime not configured") : "";
   }
 }
 
@@ -501,6 +554,80 @@ $("btn-play").addEventListener("click", async () => {
   }
 });
 
+// Karaoke panel
+const karaokePanel = $("karaoke-panel");
+const karaokeChip = $("karaoke-toggle-btn");
+
+function setKaraokePanelOpen(open) {
+  if (!karaokePanel || !karaokeChip) return;
+  karaokePanel.classList.toggle("hidden", !open);
+  karaokeChip.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+karaokeChip?.addEventListener("click", () => {
+  const open = karaokePanel?.classList.contains("hidden");
+  setKaraokePanelOpen(Boolean(open));
+});
+
+async function pushKaraoke(patch) {
+  try {
+    const res = await api("/api/karaoke", {
+      method: "POST",
+      body: JSON.stringify(patch),
+    });
+    if (res.state) renderState(res.state);
+    else if (res.karaoke && currentState) {
+      renderState({ ...currentState, karaoke: res.karaoke });
+    }
+    return res;
+  } catch (err) {
+    showToast(err.message);
+    if (currentState) renderKaraoke(currentState);
+    throw err;
+  }
+}
+
+$("karaoke-enabled")?.addEventListener("change", async (e) => {
+  const on = e.target.checked;
+  try {
+    await pushKaraoke({ enabled: on });
+    if (on) setKaraokePanelOpen(true);
+  } catch {
+    e.target.checked = !on;
+  }
+});
+
+const pushKaraokeVocals = debounce(async (v) => {
+  try {
+    await pushKaraoke({ vocal_level: v });
+  } catch {}
+}, 80);
+
+$("karaoke-vocals")?.addEventListener("pointerdown", () => {
+  draggingKey = "karaoke-vocals";
+});
+$("karaoke-vocals")?.addEventListener("pointerup", () => {
+  draggingKey = null;
+});
+$("karaoke-vocals")?.addEventListener("pointercancel", () => {
+  draggingKey = null;
+});
+$("karaoke-vocals")?.addEventListener("input", (e) => {
+  const v = Number(e.target.value);
+  $("karaoke-vocals-val").textContent = v + "%";
+  pushKaraokeVocals(v);
+});
+
+for (const btn of document.querySelectorAll(".karaoke-mode-btn")) {
+  btn.addEventListener("click", async () => {
+    const mode = btn.dataset.mode;
+    if (!mode) return;
+    try {
+      await pushKaraoke({ mode });
+    } catch {}
+  });
+}
+
 $("btn-prev").addEventListener("click", async () => {
   try {
     await api("/api/transport/prev", { method: "POST" });
@@ -659,6 +786,7 @@ window.addEventListener("keydown", (e) => {
     closeRoomsSheet();
     closeSignalModal();
     closeDrawer();
+    setKaraokePanelOpen(false);
   } else if (e.code === "Space" && e.target === document.body) {
     e.preventDefault();
     $("btn-play").click();
