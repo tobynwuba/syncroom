@@ -7,6 +7,7 @@ import { createSoloistClient, extractArtwork, pickSoloistCover } from "./lib/sol
 import { buildUnifiedState as buildUnifiedStateFrom } from "./lib/unified-state.mjs";
 import { createHttpServer } from "./lib/http-api.mjs";
 import { createKaraokeController } from "./lib/karaoke.mjs";
+import { createAuxDriftMonitor, AUX_DRIFT_POLL_MS } from "./lib/aux-drift.mjs";
 import {
   isLocalNetworkPrivacyError,
   probeAirPlayViaNc,
@@ -119,8 +120,11 @@ const karaoke = createKaraokeController({
   onChange: () => broadcastState(),
 });
 
+let auxDriftMonitor = null;
+
 function buildUnifiedState() {
-  return buildUnifiedStateFrom({
+  return {
+    ...buildUnifiedStateFrom({
     state,
     connectDeviceName: CONNECT_DEVICE_NAME,
     presetConfig: PRESET_CONFIG,
@@ -128,7 +132,22 @@ function buildUnifiedState() {
     isPipeItem: (item) => owntone.isPipeItem(item),
     syncHealthPayload: () => owntone.syncHealthPayload(),
     karaokeSnapshot: karaoke.snapshot(),
-  });
+    }),
+    auxDrift: auxDriftMonitor
+      ? auxDriftMonitor.snapshot()
+      : {
+          active: false,
+          totalMs: null,
+          bufferMs: null,
+          sinkMs: null,
+          baselineMs: null,
+          driftMs: null,
+          drifted: false,
+          sampleSpec: null,
+          resampleMethod: null,
+          updatedAt: null,
+        },
+  };
 }
 
 function broadcastState() {
@@ -142,6 +161,12 @@ function broadcastState() {
     }
   }
 }
+
+auxDriftMonitor = createAuxDriftMonitor({
+  state,
+  log,
+  onChange: () => broadcastState(),
+});
 
 const owntone = createOwntoneClient({
   baseUrl: config.OWNTONE_BASE,
@@ -158,6 +183,7 @@ const owntone = createOwntoneClient({
   notePlayerStateTransition,
   clearSlipDetected,
   buildUnifiedState,
+  onResync: () => auxDriftMonitor.noteResync(),
 });
 
 const soloist = createSoloistClient({
@@ -198,6 +224,12 @@ async function main() {
   }
 
   setInterval(() => owntone.refreshOwnTone(false), 5000);
+  // PulseAudio aux latency drift logger: samples pactl every 10 s only while
+  // OwnTone is playing and the PulseAudio (Mac mini aux) output is selected.
+  setInterval(() => {
+    auxDriftMonitor.tick().catch((err) => log("[AuxDrift] tick failed:", err.message));
+  }, AUX_DRIFT_POLL_MS);
+  log("[AuxDrift] Initialized: polling pactl every " + AUX_DRIFT_POLL_MS / 1000 + " s while OwnTone plays with the PulseAudio aux output selected");
   setInterval(() => owntone.checkBlackHoleSampleRate(), 60000);
   setInterval(owntone.pollOwntoneLog, 2000);
   // Karaoke status is written by the bridge/worker; poll so SSE clients see

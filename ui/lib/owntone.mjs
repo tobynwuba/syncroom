@@ -56,6 +56,7 @@ export function createOwntoneClient({
   notePlayerStateTransition,
   clearSlipDetected,
   buildUnifiedState,
+  onResync = null,
 }) {
   async function owntoneFetch(endpoint, options = {}) {
     const ctrl = new AbortController();
@@ -210,6 +211,9 @@ export function createOwntoneClient({
     try {
       await refreshOwnTone(false);
       log("[Resync] Stopping OwnTone for clean clock reset");
+      if (typeof onResync === "function") {
+        try { onResync(); } catch {}
+      }
       const stopRes = await owntoneFetch("/api/player/stop", { method: "PUT" });
       await sleep(400);
       const playRes = await owntoneFetch("/api/player/play", { method: "PUT" });
