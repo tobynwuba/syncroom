@@ -15,6 +15,14 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${HOME}/audio"
 SKIP_OWNTONE_BUILD=0
 SKIP_SOLOIST=0
+# Set by "syncroom setup" (Homebrew). Defaults keep the original behaviour.
+OWNTONE_BIN=""
+HELPERS_DIR=""
+SKIP_BREW=0
+KEEP_CONFIG=0
+NO_START=0
+NONINTERACTIVE=0
+AGENTS_DIR="${HOME}/Library/LaunchAgents"
 TOTAL_STEPS=9
 
 # ---------------------------------------------------------------------------
@@ -49,6 +57,17 @@ Options:
   --prefix <dir>         Install root (default: $HOME/audio)
   --skip-owntone-build   Reuse an existing OwnTone install under <prefix>/owntone
   --skip-soloist         Skip Soloist download, API key, and Spotify Connect pairing
+  --owntone-bin <path>   Install a prebuilt OwnTone binary (for example from the
+                         syncroom-owntone Homebrew formula) instead of building it
+  --helpers-dir <dir>    Copy prebuilt macOS helpers from <dir> instead of
+                         compiling them, keeping their code signatures
+  --skip-brew            Do not install Homebrew formulae or the BlackHole cask
+  --keep-config          Never overwrite an existing syncroom-config.json, and
+                         skip Soloist API key and pairing if Soloist is installed
+  --no-start             Write LaunchAgents but do not load or restart them
+  --non-interactive      Never prompt; skip the Microphone permission step
+  --agents-dir <dir>     Where to write LaunchAgent plists
+                         (default: ~/Library/LaunchAgents)
   -h, --help             Show this help
 
 Layout under --prefix:
@@ -67,6 +86,10 @@ EOF
 ask_confirm() {
   local prompt="$1"
   local reply=""
+  if [[ "$NONINTERACTIVE" -eq 1 ]]; then
+    echo "$prompt [non-interactive: assuming no]"
+    return 1
+  fi
   if [[ ! -t 0 ]]; then
     echo "${prompt} [non-interactive: assuming no]"
     return 1
@@ -77,6 +100,9 @@ ask_confirm() {
 
 pause_enter() {
   local message="$1"
+  if [[ "$NONINTERACTIVE" -eq 1 ]]; then
+    return 0
+  fi
   if [[ ! -t 0 ]]; then
     info "(non-interactive stdin; skipping wait: ${message})"
     return 0
@@ -105,7 +131,7 @@ launch_agent_label() {
 }
 
 launch_agent_path() {
-  echo "${HOME}/Library/LaunchAgents/com.${USER}.$1.plist"
+  echo "$AGENTS_DIR/com.${USER}.$1.plist"
 }
 
 bootstrap_agent() {
@@ -118,6 +144,11 @@ bootstrap_agent() {
   domain="gui/$(id -u)"
 
   [[ -f "${plist}" ]] || die "missing LaunchAgent plist: ${plist}"
+
+  if [[ "$NO_START" -eq 1 ]]; then
+    info "  not loading $label (--no-start)"
+    return 0
+  fi
 
   launchctl bootout "${domain}/${label}" >/dev/null 2>&1 || true
   launchctl bootstrap "${domain}" "${plist}"
@@ -142,6 +173,37 @@ while [[ $# -gt 0 ]]; do
     --skip-soloist)
       SKIP_SOLOIST=1
       shift
+      ;;
+    --owntone-bin)
+      [[ $# -ge 2 ]] || die "--owntone-bin requires a path"
+      OWNTONE_BIN="$2"
+      shift 2
+      ;;
+    --helpers-dir)
+      [[ $# -ge 2 ]] || die "--helpers-dir requires a directory"
+      HELPERS_DIR="$2"
+      shift 2
+      ;;
+    --skip-brew)
+      SKIP_BREW=1
+      shift
+      ;;
+    --keep-config)
+      KEEP_CONFIG=1
+      shift
+      ;;
+    --no-start)
+      NO_START=1
+      shift
+      ;;
+    --non-interactive)
+      NONINTERACTIVE=1
+      shift
+      ;;
+    --agents-dir)
+      [[ $# -ge 2 ]] || die "--agents-dir requires a directory"
+      AGENTS_DIR="$2"
+      shift 2
       ;;
     -h|--help)
       usage
@@ -222,7 +284,7 @@ mkdir -p \
   "${SOLOIST_PREFIX}/"{bin,data,cache,log} \
   "${UI_PREFIX}" \
   "${BUILD_DIR}" \
-  "${HOME}/Library/LaunchAgents"
+  "$AGENTS_DIR"
 
 # ---------------------------------------------------------------------------
 # [2/9] Homebrew dependencies
@@ -230,6 +292,9 @@ mkdir -p \
 
 step 2 "Installing Homebrew packages"
 
+if [[ "$SKIP_BREW" -eq 1 ]]; then
+  info "  skipping Homebrew packages and the BlackHole cask (--skip-brew)"
+else
 # Runtime + OwnTone build dependencies. Package names match Homebrew formulae
 # (confuse, not libconfuse; libmxml, not mxml). blackhole-2ch is a cask.
 BREW_FORMULAE=(
@@ -272,6 +337,7 @@ else
   info "  Note: BlackHole may ask for an admin password and can require a reboot"
   info "  before the CoreAudio device appears."
 fi
+fi
 
 # Refresh node path after brew install.
 if [[ -x "$(brew --prefix)/bin/node" ]]; then
@@ -289,7 +355,21 @@ info "  node: ${NODE_BIN}"
 
 step 3 "Building OwnTone ${OWNTONE_VERSION} (with SyncRoom pulse patch)"
 
-if [[ "${SKIP_OWNTONE_BUILD}" -eq 1 ]]; then
+if [[ -n "$OWNTONE_BIN" ]]; then
+  [[ -x "$OWNTONE_BIN" ]] || die "--owntone-bin not executable: $OWNTONE_BIN"
+  mkdir -p "${OWNTONE_PREFIX}/sbin"
+  if [[ -f "${OWNTONE_PREFIX}/sbin/owntone" ]] && cmp -s "$OWNTONE_BIN" "${OWNTONE_PREFIX}/sbin/owntone"; then
+    info "  OwnTone already up to date: ${OWNTONE_PREFIX}/sbin/owntone"
+  else
+    # Copy to a new file and rename it into place, so a running OwnTone keeps
+    # its old inode and the linker-signed code signature (identifier owntone)
+    # is preserved. Do not re-sign with codesign.
+    cp -p "$OWNTONE_BIN" "${OWNTONE_PREFIX}/sbin/.owntone.new.$$"
+    chmod 755 "${OWNTONE_PREFIX}/sbin/.owntone.new.$$"
+    mv -f "${OWNTONE_PREFIX}/sbin/.owntone.new.$$" "${OWNTONE_PREFIX}/sbin/owntone"
+    info "  installed prebuilt OwnTone from $OWNTONE_BIN"
+  fi
+elif [[ "${SKIP_OWNTONE_BUILD}" -eq 1 ]]; then
   [[ -x "${OWNTONE_PREFIX}/sbin/owntone" ]] \
     || die "--skip-owntone-build set but ${OWNTONE_PREFIX}/sbin/owntone is missing"
   info "  skipping OwnTone build (--skip-owntone-build)"
@@ -399,10 +479,34 @@ fi
 
 step 4 "Building macOS helpers and installing wrapper scripts"
 
-(
-  cd "${REPO_ROOT}/macos"
-  make install PREFIX="${OWNTONE_PREFIX}"
-)
+if [[ -n "$HELPERS_DIR" ]]; then
+  [[ -d "$HELPERS_DIR" ]] || die "--helpers-dir not found: $HELPERS_DIR"
+  mkdir -p "${OWNTONE_PREFIX}/bin"
+  for helper in blackhole-capture coreaudio-id blackhole-rate; do
+    [[ -f "$HELPERS_DIR/$helper" ]] || die "missing helper $HELPERS_DIR/$helper"
+    if [[ -f "${OWNTONE_PREFIX}/bin/$helper" ]] && cmp -s "$HELPERS_DIR/$helper" "${OWNTONE_PREFIX}/bin/$helper"; then
+      continue
+    fi
+    # Atomic replace keeps the code signature and identifier, which macOS ties
+    # the Microphone permission for blackhole-capture to. Unchanged helpers are
+    # left alone so an upgrade does not reset that permission.
+    cp -p "$HELPERS_DIR/$helper" "${OWNTONE_PREFIX}/bin/.$helper.new.$$"
+    chmod 755 "${OWNTONE_PREFIX}/bin/.$helper.new.$$"
+    mv -f "${OWNTONE_PREFIX}/bin/.$helper.new.$$" "${OWNTONE_PREFIX}/bin/$helper"
+  done
+  for py in blackhole-to-pipe.py karaoke_worker.py; do
+    [[ -f "${REPO_ROOT}/macos/$py" ]] && install -m 755 "${REPO_ROOT}/macos/$py" "${OWNTONE_PREFIX}/bin/"
+  done
+  for py in karaoke_dsp.py karaoke_pipe_io.py; do
+    [[ -f "${REPO_ROOT}/macos/$py" ]] && install -m 644 "${REPO_ROOT}/macos/$py" "${OWNTONE_PREFIX}/bin/"
+  done
+  info "  copied prebuilt helpers from $HELPERS_DIR"
+else
+  (
+    cd "${REPO_ROOT}/macos"
+    make install PREFIX="${OWNTONE_PREFIX}"
+  )
+fi
 
 # Soloist updater lives next to the Soloist binary (LaunchAgent path).
 install -m 755 "${REPO_ROOT}/macos/update-soloist.sh" "${SOLOIST_PREFIX}/bin/update-soloist.sh"
@@ -466,6 +570,10 @@ you need to confirm later.)
 Starting a short blackhole-capture run now so the prompt can appear...
 EOF
 
+if [[ "$NONINTERACTIVE" -eq 1 ]]; then
+  info "  non-interactive: skipping the Microphone permission prompt."
+  info "  Run ${OWNTONE_PREFIX}/bin/blackhole-capture once from Terminal and click Allow."
+else
 CAPTURE="${OWNTONE_PREFIX}/bin/blackhole-capture"
 if [[ -x "${CAPTURE}" ]]; then
   # Best-effort: run briefly to trigger TCC. Ignore failures (no device yet).
@@ -479,6 +587,7 @@ else
 fi
 
 pause_enter "After clicking Allow (or if the prompt already appeared), press Enter to continue..."
+fi
 
 # ---------------------------------------------------------------------------
 # [7/9] Human step 2 — Soloist + Spotify Connect
@@ -500,6 +609,9 @@ else
   SOLOIST_BIN="${SOLOIST_PREFIX}/bin/soloist"
   SOLOIST_ARCHIVE="soloist_release_osx_arm64.tar.gz"
   SOLOIST_URL="${SOLOIST_CDN_BASE}/${SOLOIST_ARCHIVE}"
+
+  SOLOIST_WAS_PRESENT=0
+  [[ -x "$SOLOIST_BIN" ]] && SOLOIST_WAS_PRESENT=1
 
   if [[ -x "${SOLOIST_BIN}" ]]; then
     info "  Soloist already present: $("${SOLOIST_BIN}" --version 2>/dev/null || echo "${SOLOIST_BIN}")"
@@ -528,6 +640,9 @@ EOF
     rm -rf "${TMP_SOLOIST}"
   fi
 
+  if [[ "$SOLOIST_WAS_PRESENT" -eq 1 && "$KEEP_CONFIG" -eq 1 ]]; then
+    info "  Soloist already installed; keeping existing API key and pairing"
+  else
   cat <<EOF
 Soloist needs a Spotify Soloist API key (one-time). Opening the Spotify
 developer dashboard in your browser. Create or copy a Soloist-capable key,
@@ -554,6 +669,7 @@ EOF
     info "  soloist --pair exited with status ${pair_status} (continuing; you can re-pair later)"
   else
     info "  Soloist pairing finished"
+  fi
   fi
 fi
 
@@ -698,7 +814,10 @@ fi
 
 WRITE_CONFIG=1
 if [[ -f "${CONFIG_PATH}" ]]; then
-  if ask_confirm "${CONFIG_PATH} already exists. Overwrite with auto-discovered speakers?"; then
+  if [[ "$KEEP_CONFIG" -eq 1 ]]; then
+    WRITE_CONFIG=0
+    info "  keeping existing ${CONFIG_PATH} (--keep-config)"
+  elif ask_confirm "${CONFIG_PATH} already exists. Overwrite with auto-discovered speakers?"; then
     WRITE_CONFIG=1
   else
     WRITE_CONFIG=0
@@ -759,7 +878,7 @@ console.log("  wrote " + path);
 NODE
 
   # Reload UI so it picks up the new config.
-  if launchctl print "gui/$(id -u)/$(launch_agent_label audio-ui)" >/dev/null 2>&1; then
+  if [[ "${NO_START}" -eq 0 ]] && launchctl print "gui/$(id -u)/$(launch_agent_label audio-ui)" >/dev/null 2>&1; then
     launchctl kickstart -k "gui/$(id -u)/$(launch_agent_label audio-ui)" >/dev/null 2>&1 || true
   fi
 fi
