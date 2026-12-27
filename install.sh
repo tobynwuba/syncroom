@@ -541,6 +541,251 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# BlackHole device availability
+# ---------------------------------------------------------------------------
+BLACKHOLE_DRIVER="${SYNCROOM_BLACKHOLE_DRIVER:-/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver}"
+BLACKHOLE_STATE="unknown"   # available | driver-missing | device-missing
+
+blackhole_device_present() {
+  local rate_bin="${OWNTONE_PREFIX}/bin/blackhole-rate"
+  if [[ -x "${rate_bin}" ]]; then
+    "${rate_bin}" >/dev/null 2>&1
+    return $?
+  fi
+  system_profiler SPAudioDataType 2>/dev/null | grep -q "BlackHole 2ch"
+}
+
+# Wait up to N seconds for the BlackHole device to appear.
+wait_for_blackhole_device() {
+  local secs="$1" i
+  for ((i = 0; i < secs; i++)); do
+    blackhole_device_present && return 0
+    sleep 1
+  done
+  blackhole_device_present
+}
+
+# Make sure the BlackHole 2ch device is usable. A freshly installed driver is
+# not always loaded until the macOS audio service restarts, so offer that
+# restart (it needs an admin password) and otherwise ask for a reboot.
+ensure_blackhole_device() {
+  if wait_for_blackhole_device 3; then
+    BLACKHOLE_STATE="available"
+    info "  BlackHole 2ch device is available"
+    return 0
+  fi
+
+  if [[ ! -d "${BLACKHOLE_DRIVER}" ]]; then
+    BLACKHOLE_STATE="driver-missing"
+    info "  BlackHole is not installed: ${BLACKHOLE_DRIVER} was not found."
+    info "  Install it with: brew install --cask blackhole-2ch"
+    info "  Then run setup again."
+    return 0
+  fi
+
+  BLACKHOLE_STATE="device-missing"
+  info "  The BlackHole driver is installed (${BLACKHOLE_DRIVER}),"
+  info "  but macOS has not loaded the BlackHole 2ch device yet."
+  if ask_confirm "  Restart the macOS audio service now to load it? This needs an admin password and briefly interrupts all audio."; then
+    if sudo killall coreaudiod; then
+      info "  restarted the macOS audio service; waiting for BlackHole 2ch"
+      if wait_for_blackhole_device 20; then
+        BLACKHOLE_STATE="available"
+        info "  BlackHole 2ch device is available"
+        return 0
+      fi
+    else
+      info "  could not restart the macOS audio service"
+    fi
+  fi
+  info "  BlackHole 2ch is still not available. Restart the Mac, then run setup again:"
+  info "    syncroom setup"
+  return 0
+}
+
+# Temporary launchd job used by request_microphone_access. Kept in globals so
+# the interrupt trap can clean it up.
+MIC_CHECK_LABEL=""
+MIC_CHECK_PLIST=""
+MIC_CHECK_DOMAIN=""
+
+cleanup_mic_check() {
+  if [[ -n "${MIC_CHECK_LABEL}" ]]; then
+    launchctl bootout "${MIC_CHECK_DOMAIN}/${MIC_CHECK_LABEL}" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${MIC_CHECK_PLIST}" ]]; then
+    rm -f "${MIC_CHECK_PLIST}"
+  fi
+  MIC_CHECK_LABEL=""
+  MIC_CHECK_PLIST=""
+}
+
+mic_check_interrupted() {
+  echo
+  info "  setup interrupted; stopping the temporary Microphone check"
+  cleanup_mic_check
+  trap - EXIT INT TERM HUP
+  exit 130
+}
+
+# Ask macOS for Microphone access by running blackhole-capture
+# --microphone-status through launchd, the way the bridge runs it, so the
+# permission belongs to blackhole-capture itself. The helper reports its own
+# Microphone authorization (bhcap: microphone access authorized, denied,
+# restricted or not-determined). Starting capture is not proof of access,
+# because denied access can still deliver silence, and the helper's normal
+# startup lines (device input format, set max frames, client format) are not
+# errors. Wait until the helper reports a decision, reports an error and
+# exits, or the wait times out.
+request_microphone_access() {
+  local capture="${OWNTONE_PREFIX}/bin/blackhole-capture"
+  local label="com.${USER}.syncroom-mic-check"
+  local domain="gui/$(id -u)"
+  local plist log waited=0 timeout="${SYNCROOM_MIC_WAIT_SECS:-180}"
+  local result="timeout" state="" supported=1 not_running=0
+  local args_xml
+
+  if [[ ! -x "${capture}" ]]; then
+    info "  warning: ${capture} not found; skipping the Microphone permission step"
+    return 0
+  fi
+  if [[ "${BLACKHOLE_STATE}" != "available" ]]; then
+    info "  skipping the Microphone permission step because BlackHole 2ch is not available."
+    info "  After fixing BlackHole, run setup again to grant it."
+    return 0
+  fi
+
+  # Helpers built before --microphone-status existed treat it as a device name
+  # and fail, so run those without it and fall back to capture output.
+  if ! grep -a -q -- "--microphone-status" "${capture}" 2>/dev/null; then
+    supported=0
+  fi
+
+  mkdir -p "${AGENTS_DIR}" "${OWNTONE_PREFIX}/var/log"
+  plist="${AGENTS_DIR}/${label}.plist"
+  log="${OWNTONE_PREFIX}/var/log/mic-check.log"
+  rm -f "${log}"
+  args_xml="		<string>${capture}</string>"
+  if [[ "${supported}" -eq 1 ]]; then
+    args_xml="${args_xml}
+		<string>--microphone-status</string>"
+  fi
+  cat > "${plist}" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>${label}</string>
+	<key>ProgramArguments</key>
+	<array>
+${args_xml}
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/dev/null</string>
+	<key>StandardErrorPath</key>
+	<string>${log}</string>
+</dict>
+</plist>
+EOF
+
+  MIC_CHECK_LABEL="${label}"
+  MIC_CHECK_PLIST="${plist}"
+  MIC_CHECK_DOMAIN="${domain}"
+  trap mic_check_interrupted INT TERM HUP
+  trap cleanup_mic_check EXIT
+
+  launchctl bootout "${domain}/${label}" >/dev/null 2>&1 || true
+  if ! launchctl bootstrap "${domain}" "${plist}"; then
+    info "  could not start blackhole-capture through launchd"
+    cleanup_mic_check
+    trap - EXIT INT TERM HUP
+    return 0
+  fi
+  info "  started blackhole-capture through launchd. If macOS asks for Microphone access, click Allow."
+
+  while (( waited < timeout )); do
+    if [[ -f "${log}" ]]; then
+      if grep -q "^bhcap: microphone access authorized" "${log}"; then
+        result="granted"
+        break
+      fi
+      if grep -q "^bhcap: microphone access denied" "${log}"; then
+        result="denied"
+        break
+      fi
+      if grep -q "^bhcap: microphone access restricted" "${log}"; then
+        result="restricted"
+        break
+      fi
+    fi
+
+    state="$(launchctl print "${domain}/${label}" 2>/dev/null || true)"
+    if printf '%s\n' "${state}" | grep -q "state = running"; then
+      not_running=0
+    elif (( waited < 5 )); then
+      # launchd may not report the job as running straight after bootstrap.
+      not_running=0
+    else
+      # Not running: still starting, already finished, or never started.
+      # Only decide once it has stayed that way for a few checks, and look at
+      # the log again first, because the helper may have just written its result.
+      not_running=$((not_running + 1))
+      if (( not_running >= 3 )); then
+        sleep 1
+        if [[ -f "${log}" ]] && grep -q "^bhcap: microphone access authorized" "${log}"; then
+          result="granted"
+        elif [[ -f "${log}" ]] && grep -q "^bhcap: microphone access denied" "${log}"; then
+          result="denied"
+        elif [[ -f "${log}" ]] && grep -q "^bhcap: microphone access restricted" "${log}"; then
+          result="restricted"
+        elif [[ "${supported}" -eq 0 && -f "${log}" ]] && grep -q "bhcap: capturing" "${log}"; then
+          result="unverified"
+        else
+          result="failed"
+        fi
+        break
+      fi
+    fi
+    # An older helper cannot report its permission. Once it is capturing, stop
+    # waiting, but do not claim that access is granted.
+    if [[ "${supported}" -eq 0 && -f "${log}" ]] && grep -q "bhcap: capturing" "${log}"; then
+      result="unverified"
+      break
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+
+  cleanup_mic_check
+  trap - EXIT INT TERM HUP
+
+  case "${result}" in
+    granted)
+      info "  Microphone access is granted to blackhole-capture" ;;
+    denied)
+      info "  Microphone access is denied for blackhole-capture."
+      info "  Allow blackhole-capture in System Settings > Privacy & Security > Microphone, then run setup again." ;;
+    restricted)
+      info "  Microphone access is restricted for blackhole-capture, for example by a profile or Screen Time."
+      info "  SyncRoom cannot capture BlackHole until that restriction is lifted." ;;
+    unverified)
+      info "  blackhole-capture started, but this build cannot report its Microphone permission."
+      info "  Check that blackhole-capture is allowed in System Settings > Privacy & Security > Microphone." ;;
+    failed)
+      info "  blackhole-capture stopped without reporting its Microphone permission. Its output:"
+      if [[ -s "${log}" ]]; then sed 's/^/    /' "${log}"; else info "    (no output)"; fi
+      info "  Fix the error above if there is one, then run setup again." ;;
+    timeout)
+      info "  Microphone access was not decided within ${timeout} seconds. Its output:"
+      if [[ -s "${log}" ]]; then sed 's/^/    /' "${log}"; else info "    (no output)"; fi
+      info "  If a Microphone prompt is still open, answer it. Otherwise allow blackhole-capture in System Settings > Privacy & Security > Microphone, then run setup again." ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
 # [4/9] macOS helpers + wrapper scripts
 # ---------------------------------------------------------------------------
 
@@ -595,6 +840,9 @@ render_template "${REPO_ROOT}/templates/scripts/start-soloist.sh.example" "${SOL
 chmod 755 "${SOLOIST_PREFIX}/bin/start-soloist.sh"
 info "  installed ${SOLOIST_PREFIX}/bin/start-soloist.sh"
 
+# Check that macOS has loaded the BlackHole 2ch device, and offer to load it.
+ensure_blackhole_device
+
 # Pin BlackHole to Spotify's native 44.1 kHz if the device is present.
 # Read the current rate first and only change it when it differs, so re-running
 # setup or an upgrade does not touch a device that is already at 44.1 kHz.
@@ -638,29 +886,16 @@ BlackHole virtual loopback. Without Microphone access, blackhole-capture
 blocks or reads silence under launchd.
 
 When the binary runs for the first time, macOS shows a one-time permission
-prompt. Click Allow. (System Settings → Privacy & Security → Microphone if
+prompt. Click Allow. (System Settings > Privacy & Security > Microphone if
 you need to confirm later.)
-
-Starting a short blackhole-capture run now so the prompt can appear...
 EOF
 
 if [[ "$NONINTERACTIVE" -eq 1 ]]; then
   info "  non-interactive: skipping the Microphone permission prompt."
-  info "  Run ${OWNTONE_PREFIX}/bin/blackhole-capture once from Terminal and click Allow."
+  info "  Run setup again from Terminal to grant it, or allow blackhole-capture in"
+  info "  System Settings > Privacy & Security > Microphone."
 else
-CAPTURE="${OWNTONE_PREFIX}/bin/blackhole-capture"
-if [[ -x "${CAPTURE}" ]]; then
-  # Best-effort: run briefly to trigger TCC. Ignore failures (no device yet).
-  "${CAPTURE}" >/dev/null 2>&1 &
-  capture_pid=$!
-  sleep 4
-  kill "${capture_pid}" >/dev/null 2>&1 || true
-  wait "${capture_pid}" >/dev/null 2>&1 || true
-else
-  info "  warning: ${CAPTURE} not found; skip TCC prompt for now"
-fi
-
-pause_enter "After clicking Allow (or if the prompt already appeared), press Enter to continue..."
+  request_microphone_access
 fi
 
 # ---------------------------------------------------------------------------
@@ -724,16 +959,12 @@ then return here — setup-api-key will prompt for it.
 EOF
   open "${SOLOIST_PORTAL_URL}" 2>/dev/null || info "  open ${SOLOIST_PORTAL_URL} in a browser"
 
-  pause_enter "Press Enter to run: soloist setup-api-key ..."
-
   "${SOLOIST_BIN}" setup-api-key --data-dir "${SOLOIST_PREFIX}/data"
 
   cat <<EOF
 Next: pair Spotify Connect. Soloist will advertise itself as "SyncRoom".
 On your phone or Mac, open Spotify → Connect (device picker) → tap SyncRoom.
 EOF
-  pause_enter "Press Enter to start pairing (soloist --pair)..."
-
   # Foreground pair; user completes in Spotify, then Ctrl-C or the command exits.
   set +e
   "${SOLOIST_BIN}" -n "SyncRoom" --data-dir "${SOLOIST_PREFIX}/data" --pair

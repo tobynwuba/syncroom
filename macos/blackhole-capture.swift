@@ -18,7 +18,17 @@
 // the callback drops whole frames and keeps returning immediately.
 //
 // Usage: blackhole-capture [device-uid]   (default: BlackHole2ch_UID)
+//        blackhole-capture --microphone-status [device-uid]
+//
+// --microphone-status reports this binary's macOS Microphone permission and
+// exits, so setup can check it instead of guessing from capture output. Denied
+// access can still let the audio unit start and deliver silence, so
+// "bhcap: capturing" does not prove access was granted. The status is only
+// meaningful when launchd starts the binary directly, as the bridge does: when
+// a shell starts it, macOS reports the permission of the responsible app
+// (Terminal, for example) instead.
 import AudioToolbox
+import AVFoundation
 import CoreAudio
 import Foundation
 import Synchronization
@@ -26,7 +36,45 @@ import Synchronization
 func fail(_ m: String, _ s: OSStatus = 0) -> Never { FileHandle.standardError.write("bhcap: \(m) (\(s))\n".data(using: .utf8)!); exit(1) }
 func note(_ m: String) { FileHandle.standardError.write("bhcap: \(m)\n".data(using: .utf8)!) }
 
-let targetUID = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "BlackHole2ch_UID"
+func microphoneAccessName() -> String {
+  switch AVCaptureDevice.authorizationStatus(for: .audio) {
+  case .authorized: return "authorized"
+  case .denied: return "denied"
+  case .restricted: return "restricted"
+  case .notDetermined: return "not-determined"
+  @unknown default: return "unknown"
+  }
+}
+
+let checkMicrophone = CommandLine.arguments.dropFirst().contains("--microphone-status")
+let positionalArgs = CommandLine.arguments.dropFirst().filter { $0 != "--microphone-status" }
+let targetUID = positionalArgs.first ?? "BlackHole2ch_UID"
+
+if checkMicrophone {
+  let initial = microphoneAccessName()
+  note("microphone access \(initial)")
+  if initial == "authorized" { exit(0) }
+  if initial != "not-determined" { exit(2) }
+  // Not decided yet. Ask macOS to prompt, and carry on to open the input
+  // stream, which is what has prompted for this helper before. A thread
+  // watches the status and exits once the user answers. Setup stops the job
+  // when its own wait runs out.
+  DispatchQueue.global().async {
+    AVCaptureDevice.requestAccess(for: .audio) { _ in }
+  }
+  let watcher = Thread {
+    while true {
+      Thread.sleep(forTimeInterval: 0.5)
+      let now = microphoneAccessName()
+      if now != "not-determined" {
+        note("microphone access \(now)")
+        exit(now == "authorized" ? 0 : 2)
+      }
+    }
+  }
+  watcher.name = "blackhole-capture-microphone-status"
+  watcher.start()
+}
 var t = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslateUIDToDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
 var uid = targetUID as CFString
 var dev = AudioObjectID(0)
