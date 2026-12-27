@@ -1,0 +1,620 @@
+#!/usr/bin/env bash
+# syncroom: setup, upgrade and removal for a Homebrew install of SyncRoom.
+#
+#   syncroom setup [options]      First install, and upgrades (re-run after brew upgrade)
+#   syncroom start               Load the SyncRoom LaunchAgents
+#   syncroom stop                Unload the SyncRoom LaunchAgents
+#   syncroom status              Show LaunchAgents, config and versions
+#   syncroom uninstall [options] Stop services and remove installed files
+#
+# setup reuses install.sh from this package with the Homebrew options:
+# prebuilt OwnTone and helpers, no Homebrew installs except the BlackHole cask,
+# and existing config is always kept.
+set -euo pipefail
+
+# Resolve symlinks so the Homebrew bin/syncroom symlink finds libexec.
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "${SOURCE}" ]]; do
+  DIR="$(cd "$(dirname "${SOURCE}")" && pwd)"
+  SOURCE="$(readlink "${SOURCE}")"
+  [[ "${SOURCE}" != /* ]] && SOURCE="${DIR}/${SOURCE}"
+done
+SCRIPT_DIR="$(cd "$(dirname "${SOURCE}")" && pwd)"
+
+if [[ -f "${SCRIPT_DIR}/install.sh" ]]; then
+  ROOT="${SCRIPT_DIR}"                 # running from a checkout
+elif [[ -f "${SCRIPT_DIR}/../install.sh" ]]; then
+  ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"   # running from bin/ in a checkout
+elif [[ -f "${SCRIPT_DIR}/../libexec/install.sh" ]]; then
+  ROOT="$(cd "${SCRIPT_DIR}/../libexec" && pwd)"   # Homebrew layout
+else
+  echo "error: cannot find install.sh next to ${SOURCE}" >&2
+  exit 1
+fi
+
+PREFIX="${SYNCROOM_PREFIX:-${HOME}/audio}"
+AGENTS_DIR="${SYNCROOM_AGENTS_DIR:-${HOME}/Library/LaunchAgents}"
+OWNTONE_BIN="${SYNCROOM_OWNTONE_BIN:-}"
+HELPERS_DIR="${SYNCROOM_HELPERS_DIR:-}"
+
+AGENT_NAMES=(pulseaudio owntone blackhole-bridge soloist soloist-updater audio-ui)
+
+die() { echo "error: $*" >&2; exit 1; }
+info() { echo "$*"; }
+
+usage() {
+  cat <<'EOF'
+syncroom: set up and manage a Homebrew install of SyncRoom
+
+Usage:
+  syncroom setup [options]
+  syncroom start | stop | status
+  syncroom uninstall [options]
+
+setup options:
+  --prefix <dir>     Install root (default: $HOME/audio)
+  --skip-soloist     Skip Soloist download, API key and Spotify Connect pairing
+  --skip-blackhole   Do not install the BlackHole 2ch cask
+  --no-start         Write LaunchAgents but do not load them (start later with
+                     "syncroom start")
+  --restart          Restart LaunchAgents that are already running, so they pick
+                     up upgraded binaries and plists
+  --agents-dir <dir> LaunchAgent directory (default: ~/Library/LaunchAgents)
+
+uninstall options:
+  --prefix <dir>     Install root (default: $HOME/audio)
+  --purge            Also delete config, OwnTone config, the database and
+                     Soloist pairing data (default: keep them)
+                     Only files SyncRoom installed are removed; other files
+                     under the prefix are left alone.
+  --yes              Do not ask for confirmation
+
+Re-running "syncroom setup" after "brew upgrade syncroom" updates OwnTone, the
+helpers, the UI and the LaunchAgent plists, and keeps your config, OwnTone
+config, database and Soloist pairing. Running services are left alone unless
+you pass --restart.
+EOF
+}
+
+label_for() { echo "com.${USER}.$1"; }
+domain() { echo "gui/$(id -u)"; }
+
+agent_loaded() {
+  launchctl print "$(domain)/$1" >/dev/null 2>&1
+}
+
+find_owntone_bin() {
+  if [[ -n "${OWNTONE_BIN}" ]]; then
+    echo "${OWNTONE_BIN}"
+    return
+  fi
+  if command -v brew >/dev/null 2>&1; then
+    local p
+    p="$(brew --prefix syncroom-owntone 2>/dev/null || true)"
+    if [[ -n "${p}" && -x "${p}/sbin/owntone" ]]; then
+      echo "${p}/sbin/owntone"
+      return
+    fi
+  fi
+  echo ""
+}
+
+# Normalise PREFIX the same way install.sh does, and refuse paths that are too
+# broad to be a SyncRoom install root.
+normalise_prefix() {
+  if [[ "${PREFIX:0:1}" == "~" ]]; then
+    if [[ "${#PREFIX}" -eq 1 ]]; then
+      PREFIX="${HOME}"
+    elif [[ "${PREFIX:1:1}" == "/" ]]; then
+      PREFIX="${HOME}/${PREFIX:2}"
+    fi
+  fi
+  [[ "${PREFIX}" == /* ]] || PREFIX="${PWD%/}/${PREFIX}"
+  while [[ "${PREFIX}" != "/" && "${PREFIX}" == */ ]]; do PREFIX="${PREFIX%/}"; done
+  PREFIX="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "${PREFIX}" 2>/dev/null || echo "${PREFIX}")"
+}
+
+check_safe_prefix() {
+  normalise_prefix
+  local home_real
+  home_real="$(cd "${HOME}" 2>/dev/null && pwd -P || echo "${HOME}")"
+  case "${PREFIX}" in
+    /|/Users|/private|/tmp|/private/tmp|/var|/opt|/opt/homebrew|/usr|/usr/local|/Applications|/Library|/System)
+      die "refusing to use ${PREFIX} as the SyncRoom prefix" ;;
+  esac
+  if [[ "${PREFIX}" == "${HOME}" || "${PREFIX}" == "${home_real}" ]]; then
+    die "refusing to use the home directory as the SyncRoom prefix"
+  fi
+  if [[ "${home_real}/" == "${PREFIX}/"* ]]; then
+    die "refusing to use ${PREFIX}, which contains the home directory"
+  fi
+  if [[ -d "${PREFIX}" ]] && [[ -n "$(ls -A "${PREFIX}" 2>/dev/null)" ]]; then
+    if [[ ! -e "${PREFIX}/owntone" && ! -e "${PREFIX}/ui" && ! -e "${PREFIX}/soloist" && ! -e "${PREFIX}/syncroom-config.json" ]]; then
+      die "${PREFIX} does not look like a SyncRoom install (no owntone, ui, soloist or syncroom-config.json)"
+    fi
+  fi
+}
+
+# True when the config is missing, unreadable, or lists no speakers in any preset.
+config_needs_discovery() {
+  local cfg="${PREFIX}/syncroom-config.json"
+  [[ -f "${cfg}" ]] || return 0
+  local node_bin="node"
+  command -v node >/dev/null 2>&1 || node_bin="$(brew --prefix 2>/dev/null)/bin/node"
+  "${node_bin}" -e '
+    const fs = require("fs");
+    let c;
+    try { c = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch { process.exit(0); }
+    const presets = c && typeof c.presets === "object" && c.presets ? Object.values(c.presets) : [];
+    const n = presets.reduce((acc, p) => acc + ((p && Array.isArray(p.outputs)) ? p.outputs.length : 0), 0);
+    process.exit(n > 0 ? 1 : 0);
+  ' "${cfg}"
+}
+
+# Write syncroom-config.json from OwnTone's output list, but only when the
+# config is missing or has no speakers, and only once OwnTone answers with at
+# least one speaker. Otherwise leave it for the next start.
+discover_speakers_if_needed() {
+  local cfg="${PREFIX}/syncroom-config.json"
+  if ! config_needs_discovery; then
+    return 0
+  fi
+  local url="http://127.0.0.1:3689/api/outputs"
+  local json="" i
+  for i in $(seq 1 60); do
+    if json="$(curl -fsS --max-time 2 "${url}" 2>/dev/null)"; then
+      break
+    fi
+    json=""
+    sleep 1
+  done
+  if [[ -z "${json}" ]]; then
+    info "OwnTone is not reachable yet; speakers will be discovered on the next syncroom start."
+    return 0
+  fi
+  local node_bin="node"
+  command -v node >/dev/null 2>&1 || node_bin="$(brew --prefix 2>/dev/null)/bin/node"
+  CONFIG_PATH="${cfg}" OWNTONE_PREFIX="${PREFIX}/owntone" USER_NAME="${USER}" OUTPUTS_JSON="${json}" "${node_bin}" <<'NODE'
+const fs = require("fs");
+const path = process.env.CONFIG_PATH;
+let data;
+try { data = JSON.parse(process.env.OUTPUTS_JSON || "{}"); } catch { data = {}; }
+const wanted = new Set(["AirPlay", "AirPlay 2", "Chromecast", "Pulseaudio"]);
+const outputs = (data.outputs || []).filter((o) => wanted.has(o.type));
+if (outputs.length === 0) {
+  console.log("  OwnTone reports no speakers yet; speakers will be discovered on the next syncroom start.");
+  process.exit(0);
+}
+let config = null;
+if (fs.existsSync(path)) {
+  try { config = JSON.parse(fs.readFileSync(path, "utf8")); } catch { config = null; }
+}
+const names = outputs.map((o) => o.name);
+const airplay = outputs.find((o) => o.type === "AirPlay" || o.type === "AirPlay 2");
+if (config && typeof config === "object") {
+  // Keep other settings; only fill in the empty presets.
+  const presets = config.presets && typeof config.presets === "object" ? config.presets : {};
+  const keys = Object.keys(presets);
+  if (keys.length === 0) {
+    config.presets = { "whole-home": { label: "Whole Home", outputs: names } };
+  } else {
+    for (const k of keys) presets[k].outputs = names.slice();
+    config.presets = presets;
+  }
+  if (!config.airplay_probe_label || config.airplay_probe_label === "AirPlay receiver") {
+    if (airplay) config.airplay_probe_label = airplay.name;
+  }
+} else {
+  config = {
+    port: 8080,
+    host: "0.0.0.0",
+    owntone_url: "http://127.0.0.1:3689",
+    soloist_ws_url: "ws://127.0.0.1:8081",
+    airplay_probe_host: "",
+    airplay_probe_port: 7000,
+    airplay_probe_label: airplay ? airplay.name : "AirPlay receiver",
+    owntone_launchd_label: "com." + process.env.USER_NAME + ".owntone",
+    connect_device_name: "SyncRoom",
+    auto_pause_idle_sec: 20,
+    owntone_log_path: process.env.OWNTONE_PREFIX.replace(/\/+$/, "") + "/var/log/owntone.log",
+    presets: { "whole-home": { label: "Whole Home", outputs: names } },
+  };
+}
+fs.writeFileSync(path, JSON.stringify(config, null, 2) + "\n");
+console.log("  discovered " + names.length + " output(s): " + names.join(", "));
+console.log("  wrote " + path);
+NODE
+}
+
+cmd_setup() {
+
+  local skip_soloist=0 skip_blackhole=0 no_start=0 restart=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --prefix) [[ $# -ge 2 ]] || die "--prefix requires a directory"; PREFIX="$2"; shift 2 ;;
+      --agents-dir) [[ $# -ge 2 ]] || die "--agents-dir requires a directory"; AGENTS_DIR="$2"; shift 2 ;;
+      --skip-soloist) skip_soloist=1; shift ;;
+      --skip-blackhole) skip_blackhole=1; shift ;;
+      --no-start) no_start=1; shift ;;
+      --restart) restart=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown setup option: $1 (try syncroom --help)" ;;
+    esac
+  done
+
+  [[ "$(uname -s)" == "Darwin" ]] || die "SyncRoom setup only supports macOS"
+
+  local owntone_bin
+  owntone_bin="$(find_owntone_bin)"
+  [[ -n "${owntone_bin}" && -x "${owntone_bin}" ]] \
+    || die "patched OwnTone not found. Install it with: brew install tobynwuba/tap/syncroom-owntone"
+
+  if [[ -z "${HELPERS_DIR}" && -d "${ROOT}/helpers" ]]; then
+    HELPERS_DIR="${ROOT}/helpers"
+  fi
+
+  # BlackHole is a cask and needs an admin password, so setup installs it
+  # rather than making it a formula dependency.
+  if [[ "${skip_blackhole}" -eq 0 ]]; then
+    if brew list --cask blackhole-2ch >/dev/null 2>&1; then
+      info "BlackHole 2ch already installed"
+    else
+      info "Installing BlackHole 2ch (macOS may ask for an admin password)"
+      brew install --cask blackhole-2ch
+    fi
+  fi
+
+  # Remember which agents were loaded and what their plists looked like, so an
+  # upgrade does not restart audio that is already playing.
+  local name label plist
+  local loaded_before=""
+  local plist_before_dir
+  plist_before_dir="$(mktemp -d "${TMPDIR:-/tmp}/syncroom-plists.XXXXXX")"
+  for name in "${AGENT_NAMES[@]}"; do
+    label="$(label_for "${name}")"
+    plist="${AGENTS_DIR}/${label}.plist"
+    if agent_loaded "${label}"; then
+      loaded_before="${loaded_before} ${name}"
+    fi
+    [[ -f "${plist}" ]] && cp -p "${plist}" "${plist_before_dir}/${label}.plist"
+  done
+
+  local args=(
+    --prefix "${PREFIX}"
+    --agents-dir "${AGENTS_DIR}"
+    --owntone-bin "${owntone_bin}"
+    --skip-brew
+    --keep-config
+    --no-start
+    --defer-config
+  )
+  [[ -n "${HELPERS_DIR}" ]] && args+=(--helpers-dir "${HELPERS_DIR}")
+  [[ "${skip_soloist}" -eq 1 ]] && args+=(--skip-soloist)
+  [[ -t 0 ]] || args+=(--non-interactive)
+
+  "${ROOT}/install.sh" "${args[@]}"
+
+  if [[ "${no_start}" -eq 1 ]]; then
+    info "LaunchAgents written but not loaded (--no-start). Start them with: syncroom start"
+    rm -rf "${plist_before_dir}"
+    return 0
+  fi
+
+  info ""
+  info "Starting LaunchAgents..."
+  for name in "${AGENT_NAMES[@]}"; do
+    label="$(label_for "${name}")"
+    plist="${AGENTS_DIR}/${label}.plist"
+    [[ -f "${plist}" ]] || continue
+    if [[ " ${loaded_before} " == *" ${name} "* ]]; then
+      if [[ "${restart}" -eq 1 ]]; then
+        launchctl bootout "$(domain)/${label}" >/dev/null 2>&1 || true
+        launchctl bootstrap "$(domain)" "${plist}"
+        info "  restarted ${label}"
+      elif [[ -f "${plist_before_dir}/${label}.plist" ]] && ! cmp -s "${plist_before_dir}/${label}.plist" "${plist}"; then
+        info "  ${label} is running with its previous plist; apply it with: syncroom setup --restart"
+      else
+        info "  ${label} already running, left alone"
+      fi
+    else
+      launchctl bootout "$(domain)/${label}" >/dev/null 2>&1 || true
+      launchctl bootstrap "$(domain)" "${plist}"
+      info "  loaded ${label}"
+    fi
+  done
+  rm -rf "${plist_before_dir}"
+
+  discover_speakers_if_needed
+}
+
+cmd_start() {
+  local name label plist
+  for name in "${AGENT_NAMES[@]}"; do
+    label="$(label_for "${name}")"
+    plist="${AGENTS_DIR}/${label}.plist"
+    [[ -f "${plist}" ]] || { info "  ${label}: no plist, skipped"; continue; }
+    if agent_loaded "${label}"; then
+      info "  ${label} already running"
+    else
+      launchctl bootstrap "$(domain)" "${plist}" && info "  loaded ${label}"
+    fi
+  done
+  discover_speakers_if_needed
+}
+
+cmd_stop() {
+  local name label
+  for name in "${AGENT_NAMES[@]}"; do
+    label="$(label_for "${name}")"
+    if agent_loaded "${label}"; then
+      launchctl bootout "$(domain)/${label}" >/dev/null 2>&1 || true
+      info "  stopped ${label}"
+    else
+      info "  ${label} was not running"
+    fi
+  done
+}
+
+cmd_status() {
+  local name label
+  info "prefix: ${PREFIX}"
+  for name in "${AGENT_NAMES[@]}"; do
+    label="$(label_for "${name}")"
+    if agent_loaded "${label}"; then
+      info "  ${label}: running"
+    elif [[ -f "${AGENTS_DIR}/${label}.plist" ]]; then
+      info "  ${label}: installed, not running"
+    else
+      info "  ${label}: not installed"
+    fi
+  done
+  [[ -f "${PREFIX}/syncroom-config.json" ]] && info "config: ${PREFIX}/syncroom-config.json"
+  if [[ -x "${PREFIX}/owntone/sbin/owntone" ]]; then
+    info "owntone: $("${PREFIX}/owntone/sbin/owntone" -v 2>&1 | head -1 || true)"
+  fi
+  [[ -f "${ROOT}/VERSION" ]] && info "syncroom: $(cat "${ROOT}/VERSION")"
+  return 0
+}
+
+
+# Known program files for installs that predate .syncroom-manifest.
+# Backups (*.bak*, *.prev, *.orig), source trees, media and logs are not listed.
+fallback_program_files() {
+  local rel f
+  for rel in \
+    owntone/sbin/owntone \
+    owntone/lib/libinotify.0.dylib \
+    owntone/lib/libinotify.dylib \
+    owntone/lib/libinotify.a \
+    owntone/lib/libinotify.la \
+    owntone/lib/pkgconfig/libinotify.pc \
+    owntone/include/sys/inotify.h \
+    owntone/lib/owntone/owntone-sqlext.so \
+    owntone/lib/owntone/owntone-sqlext.la \
+    owntone/etc/owntone.conf.dist \
+    owntone/etc/systemd/system/owntone.service \
+    owntone/etc/systemd/system/owntone@.service \
+    owntone/bin/blackhole-capture \
+    owntone/bin/blackhole-rate \
+    owntone/bin/coreaudio-id \
+    owntone/bin/blackhole-to-pipe.py \
+    owntone/bin/blackhole-to-pipe.sh \
+    owntone/bin/karaoke_dsp.py \
+    owntone/bin/karaoke_pipe_io.py \
+    owntone/bin/karaoke_worker.py \
+    owntone/bin/run-owntone.sh \
+    owntone/bin/start-pulseaudio.sh \
+    owntone/media/spotify.pipe \
+    soloist/bin/soloist \
+    soloist/bin/start-soloist.sh \
+    soloist/bin/update-soloist.sh \
+    soloist/CHANGELOG.md
+  do
+    printf 'program\t%s\n' "${rel}"
+  done
+  for rel in owntone/share/doc/owntone owntone/share/man owntone/share/owntone; do
+    [[ -d "${PREFIX}/${rel}" ]] || continue
+    while IFS= read -r -d '' f; do
+      printf 'program\t%s\n' "${f#${PREFIX}/}"
+    done < <(find "${PREFIX}/${rel}" \( -type f -o -type l \) -print0)
+  done
+  if [[ -d "${ROOT}/ui" ]]; then
+    while IFS= read -r -d '' f; do
+      printf 'program\t%s\n' "ui/${f#${ROOT}/ui/}"
+    done < <(find "${ROOT}/ui" -type f -print0)
+  fi
+}
+
+# A manifest path must be relative, stay inside the prefix, and sit under one
+# of the directories SyncRoom installs into.
+manifest_path_ok() {
+  local rel="$1"
+  [[ -n "${rel}" ]] || return 1
+  [[ "${rel}" != /* ]] || return 1
+  case "/${rel}/" in
+    */../*|*/./*) return 1 ;;
+  esac
+  case "${rel}" in
+    owntone/?*|soloist/?*|ui/?*|.build/?*|syncroom-config.json) return 0 ;;
+  esac
+  return 1
+}
+
+# True when rel is, or is inside, config, the OwnTone database or Soloist data.
+is_user_data() {
+  case "$1" in
+    syncroom-config.json|owntone/etc/owntone.conf) return 0 ;;
+    owntone/var/cache|owntone/var/cache/*|soloist/data|soloist/data/*) return 0 ;;
+  esac
+  return 1
+}
+
+# True when the directory holding target resolves to somewhere inside the
+# prefix, so a symlinked folder cannot make uninstall delete files elsewhere.
+parent_inside_prefix() {
+  local parent real_parent real_prefix
+  parent="$(dirname "$1")"
+  [[ -d "${parent}" ]] || return 1
+  real_parent="$(cd "${parent}" 2>/dev/null && pwd -P)" || return 1
+  real_prefix="$(cd "${PREFIX}" 2>/dev/null && pwd -P)" || return 1
+  [[ "${real_parent}" == "${real_prefix}" || "${real_parent}" == "${real_prefix}/"* ]]
+}
+
+remove_installed_files() {
+  local purge="$1"
+  local manifest="${PREFIX}/.syncroom-manifest"
+  local entries kind rel target removed=0 kept=0
+  entries="$(mktemp "${TMPDIR:-/tmp}/syncroom-manifest.XXXXXX")"
+
+  if [[ -f "${manifest}" ]]; then
+    info "  using install manifest ${manifest}"
+    grep -v '^#' "${manifest}" > "${entries}" || true
+  else
+    info "  no install manifest; removing only known SyncRoom program files"
+    fallback_program_files > "${entries}"
+    printf 'data\t%s\n' syncroom-config.json owntone/etc/owntone.conf >> "${entries}"
+  fi
+
+  while IFS=$'\t' read -r kind rel || [[ -n "${kind}" ]]; do
+    [[ -n "${kind}" ]] || continue
+    if [[ "${kind}" != "program" && "${kind}" != "data" ]]; then
+      info "  skipped unrecognised manifest line: ${kind} ${rel}"
+      continue
+    fi
+    if ! manifest_path_ok "${rel}"; then
+      info "  skipped unsafe manifest path: ${rel}"
+      continue
+    fi
+    if is_user_data "${rel}"; then
+      kind="data"
+    fi
+    target="${PREFIX}/${rel}"
+    if [[ "${kind}" == "data" && "${purge}" -eq 0 ]]; then
+      if [[ -e "${target}" || -L "${target}" ]]; then kept=$((kept + 1)); fi
+      continue
+    fi
+    if [[ -L "${target}" || ( -e "${target}" && ! -d "${target}" ) ]]; then
+      if ! parent_inside_prefix "${target}"; then
+        info "  skipped ${rel}: its folder resolves outside ${PREFIX}"
+        continue
+      fi
+      rm -f "${target}"
+      removed=$((removed + 1))
+    fi
+  done < "${entries}"
+  rm -f "${entries}"
+
+  # Without a manifest, the database and Soloist pairing are directories whose
+  # contents are created at runtime, so purge removes their files explicitly.
+  # With a manifest, database and pairing files created after setup are not
+  # listed, so purge removes them here as well.
+  if [[ "${purge}" -eq 1 ]]; then
+    local d
+    for d in owntone/var/cache soloist/data; do
+      [[ -d "${PREFIX}/${d}" ]] || continue
+      if [[ -L "${PREFIX}/${d}" ]] || ! parent_inside_prefix "${PREFIX}/${d}/x"; then
+        info "  skipped ${d}: it is a symlink or resolves outside ${PREFIX}"
+        continue
+      fi
+      while IFS= read -r -d '' target; do
+        rm -f "${target}"
+        removed=$((removed + 1))
+      done < <(find "${PREFIX}/${d}" \( -type f -o -type l -o -type p \) -print0)
+    done
+  fi
+
+  # Drop directories that are now empty. Directories that still hold anything
+  # else stay.
+  local top
+  for top in owntone soloist ui; do
+    [[ -d "${PREFIX}/${top}" && ! -L "${PREFIX}/${top}" ]] || continue
+    find "${PREFIX}/${top}" -depth -type d -empty -delete 2>/dev/null || true
+  done
+  if [[ -f "${manifest}" ]]; then
+    rm -f "${manifest}"
+  fi
+
+  info "  removed ${removed} SyncRoom file(s) under ${PREFIX}"
+  if [[ "${purge}" -eq 1 ]]; then
+    info "  config, database and Soloist pairing were included (--purge)"
+  else
+    info "  kept ${kept} config, database or pairing item(s); remove them with: syncroom uninstall --purge --yes"
+  fi
+  local left=""
+  for top in owntone soloist ui .build; do
+    [[ -e "${PREFIX}/${top}" ]] && left="${left} ${top}"
+  done
+  if [[ -n "${left}" ]]; then
+    info "  left in place because they still contain other files:${left}"
+  fi
+}
+
+cmd_uninstall() {
+  local purge=0 assume_yes=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --prefix) [[ $# -ge 2 ]] || die "--prefix requires a directory"; PREFIX="$2"; shift 2 ;;
+      --agents-dir) [[ $# -ge 2 ]] || die "--agents-dir requires a directory"; AGENTS_DIR="$2"; shift 2 ;;
+      --purge) purge=1; shift ;;
+      --yes|-y) assume_yes=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown uninstall option: $1" ;;
+    esac
+  done
+
+  check_safe_prefix
+
+  # Ask before stopping anything, so declining leaves playback running.
+  if [[ "${assume_yes}" -eq 0 ]]; then
+    if [[ ! -t 0 ]]; then
+      info "Not uninstalling (non-interactive; pass --yes). Nothing was stopped or deleted."
+      return 0
+    fi
+    local reply=""
+    if [[ "${purge}" -eq 1 ]]; then
+      read -r -p "Stop SyncRoom and delete its installed files, config, database and Soloist pairing under ${PREFIX}? [y/N] " reply || true
+    else
+      read -r -p "Stop SyncRoom and delete its installed files under ${PREFIX}? Config, database and Soloist pairing are kept. [y/N] " reply || true
+    fi
+    [[ "${reply}" == "y" || "${reply}" == "Y" || "${reply}" == "yes" ]] || { info "Cancelled. Nothing was stopped or deleted."; return 0; }
+  fi
+
+  cmd_stop
+  local name label plist
+  for name in "${AGENT_NAMES[@]}"; do
+    label="$(label_for "${name}")"
+    plist="${AGENTS_DIR}/${label}.plist"
+    if [[ -f "${plist}" ]]; then
+      rm -f "${plist}"
+      info "  removed ${plist}"
+    fi
+  done
+
+
+  # Remove only files SyncRoom installed. The manifest written by install.sh
+  # lists them. Installs made before the manifest existed use a conservative
+  # list of known program files. Either way, other files and folders under the
+  # prefix (source trees, media, handoff notes, patches, backups, logs, the
+  # karaoke environment) are left alone, and nothing is copied to a temp folder.
+  if [[ -d "${PREFIX}" ]]; then
+    remove_installed_files "${purge}"
+  fi
+
+  info ""
+  info "Homebrew packages were left installed. To remove them:"
+  info "  brew uninstall syncroom syncroom-owntone"
+  info "  brew uninstall --cask blackhole-2ch"
+}
+
+[[ $# -ge 1 ]] || { usage; exit 1; }
+command="$1"
+shift
+case "${command}" in
+  setup) cmd_setup "$@" ;;
+  start) cmd_start "$@" ;;
+  stop) cmd_stop "$@" ;;
+  status) cmd_status "$@" ;;
+  uninstall) cmd_uninstall "$@" ;;
+  -h|--help|help) usage ;;
+  *) usage; exit 1 ;;
+esac

@@ -1,0 +1,391 @@
+--- pulse.c.orig
++++ pulse.c
+@@ -27,6 +27,9 @@
+ #include <errno.h>
+ #include <stdint.h>
+ #include <inttypes.h>
++#include <stdbool.h>
++#include <time.h>
++#include <sys/time.h>
+ 
+ #include <event2/event.h>
+ #include <pulse/pulseaudio.h>
+@@ -41,6 +44,17 @@
+ #define PULSE_MAX_DEVICES 64
+ #define PULSE_LOG_MAX 10
+ 
++// Latency-locked clock servo parameters
++#define PULSE_SERVO_INTERVAL_NS     (2000000000ULL)  // Check latency every 2 s
++#define PULSE_SERVO_WARMUP_NS       (5000000000ULL)  // Wait 5 s after start/resume before arming
++#define PULSE_SERVO_LOG_INTERVAL_NS (30000000000ULL) // Rate-limit routine servo logs to 30 s
++#define PULSE_SERVO_DEADBAND_US     (2000LL)         // +/-2 ms deadband around target latency
++#define PULSE_SERVO_TAU_S           (20LL)           // ~20 s proportional recovery time constant
++#define PULSE_SERVO_MAX_PPM_DIV     (400)            // +/-0.25% max rate nudge (+/-110 Hz @ 44.1 kHz)
++#define PULSE_SERVO_MIN_VALID_US    (100000)         // Buffered audio below 100 ms means the stream is not in steady playback
++#define PULSE_SERVO_WINDOW          5                // Median window over the last 5 readings (10 s)
++#define PULSE_SERVO_OUTLIER_US      (80000LL)        // Reading > 80 ms from the median is treated as an outlier
++#define PULSE_SERVO_OUTLIER_ACCEPT  4                // ...unless 4 consecutive outliers agree with each other (real step, ~8 s)
+ /* TODO for Pulseaudio
+    - Add real sync with AirPlay
+    - Allow per-sink latency config
+@@ -72,7 +86,23 @@
+   struct media_quality quality;
+ 
+   uint64_t delay_ms;
++
++  // Latency-locked clock servo state
++  uint32_t nominal_rate;
++  uint32_t current_rate;
++  pa_usec_t target_latency_us;
++  uint64_t servo_start_ns;
++  uint64_t last_servo_ns;
++  uint64_t last_servo_log_ns;
++  bool servo_armed;
+ 
++  // Median filter and outlier rejection over timing-info readings
++  int64_t servo_hist[PULSE_SERVO_WINDOW];
++  int servo_hist_count;
++  int servo_hist_next;
++  int64_t servo_outliers[PULSE_SERVO_OUTLIER_ACCEPT];
++  int servo_outlier_count;
++
+   int logcount;
+ 
+   struct pulse_session *next;
+@@ -577,8 +607,282 @@
+ 
+   if (pulse.mainloop)
+     pa_threaded_mainloop_free(pulse.mainloop);
++}
++
++static uint64_t
++pulse_monotonic_ns(void)
++{
++  struct timespec ts;
++
++  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
++    return 0;
++
++  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
++}
++
++static void
++pulse_servo_reset(struct pulse_session *ps)
++{
++  ps->current_rate = ps->nominal_rate;
++  ps->servo_start_ns = 0;
++  ps->last_servo_ns = 0;
++  ps->last_servo_log_ns = 0;
++  ps->servo_armed = false;
++  ps->servo_hist_count = 0;
++  ps->servo_hist_next = 0;
++  ps->servo_outlier_count = 0;
++}
++
++static int64_t
++pulse_servo_median(const int64_t *vals, int n)
++{
++  int64_t tmp[PULSE_SERVO_WINDOW];
++  int i, j;
++  int64_t v;
++
++  for (i = 0; i < n; i++)
++    tmp[i] = vals[i];
++
++  for (i = 1; i < n; i++)
++    {
++      v = tmp[i];
++      for (j = i - 1; j >= 0 && tmp[j] > v; j--)
++	tmp[j + 1] = tmp[j];
++      tmp[j + 1] = v;
++    }
++
++  return tmp[n / 2];
++}
++
++static int64_t
++pulse_servo_abs(int64_t v)
++{
++  return (v < 0) ? -v : v;
+ }
+ 
++// Reads the latency of audio queued in the server-side playback buffer plus the
++// sink latency from the raw timing info, i.e. the same "Buffer Latency" +
++// "Sink Latency" that "pactl list sink-inputs" (and SyncRoom's AuxDrift logger)
++// report. Unlike pa_stream_get_latency(), this does not depend on PulseAudio's
++// interpolated playback clock (smoother), which becomes inconsistent once
++// pa_stream_update_sample_rate() has changed the stream rate.
++// The buffer part is converted at the nominal rate so rate nudges do not
++// rescale the measurement. Returns false if no usable reading is available.
++static bool
++pulse_servo_measure(struct pulse_session *ps, int64_t *total_us, int64_t *buffer_us, int64_t *sink_us)
++{
++  const pa_timing_info *ti;
++  const pa_sample_spec *ss;
++  pa_sample_spec nominal_ss;
++  int64_t queued_bytes;
++
++  ti = pa_stream_get_timing_info(ps->stream);
++  ss = pa_stream_get_sample_spec(ps->stream);
++  if (!ti || !ss || ti->read_index_corrupt || ti->write_index_corrupt)
++    return false;
++
++  queued_bytes = ti->write_index - ti->read_index;
++
++  // The client updates write_index on every pa_stream_write(), but read_index
++  // only when a timing update arrives from the server. With
++  // PA_STREAM_AUTO_TIMING_UPDATE the update interval backs off to as much as
++  // 1.5 s, so the raw difference overstates the queued audio by the amount
++  // played since ti->timestamp. Subtract that playback to get the current
++  // server-side buffer depth (what "pactl list sink-inputs" reports).
++  if (ti->playing)
++    {
++      struct timeval now_tv;
++      int64_t age_us;
++
++      pa_gettimeofday(&now_tv);
++      age_us = ((int64_t)now_tv.tv_sec - (int64_t)ti->timestamp.tv_sec) * 1000000LL
++	+ ((int64_t)now_tv.tv_usec - (int64_t)ti->timestamp.tv_usec);
++      if (age_us > 0 && age_us < 5000000LL)
++	queued_bytes -= (int64_t)pa_usec_to_bytes((pa_usec_t)age_us, ss);
++    }
++
++  if (queued_bytes < 0)
++    queued_bytes = 0;
++
++  nominal_ss = *ss;
++  nominal_ss.rate = ps->nominal_rate;
++
++  *buffer_us = (int64_t)pa_bytes_to_usec((uint64_t)queued_bytes, &nominal_ss);
++  *sink_us = (int64_t)ti->sink_usec;
++  *total_us = *buffer_us + *sink_us;
++  return true;
++}
++
++// Must be called while holding pa_threaded_mainloop_lock(pulse.mainloop)
++static void
++pulse_servo_step(struct pulse_session *ps)
++{
++  uint64_t now_ns;
++  int64_t raw_us;
++  int64_t buffer_us;
++  int64_t sink_us;
++  int64_t latency_us;
++  int64_t target_us;
++  int64_t median_us;
++  int64_t error_us;
++  int64_t abs_error_us;
++  int64_t delta_hz;
++  int64_t max_delta_hz;
++  uint32_t new_rate;
++  uint32_t rate_diff;
++  bool consistent;
++  int i;
++  pa_operation *o;
++
++  if (!ps->stream || ps->nominal_rate == 0 || ps->target_latency_us == 0)
++    return;
++
++  if (pa_stream_get_state(ps->stream) != PA_STREAM_READY || pa_stream_is_corked(ps->stream))
++    return;
++
++  now_ns = pulse_monotonic_ns();
++  if (now_ns == 0)
++    return;
++
++  if (ps->servo_start_ns == 0)
++    {
++      ps->servo_start_ns = now_ns;
++      ps->last_servo_ns = now_ns;
++      return;
++    }
++
++  if (now_ns - ps->last_servo_ns < PULSE_SERVO_INTERVAL_NS)
++    return;
++
++  ps->last_servo_ns = now_ns;
++
++  if (!pulse_servo_measure(ps, &raw_us, &buffer_us, &sink_us))
++    return;
++
++  // Not in steady playback (e.g. still prebuffering or draining after a flush)
++  if (buffer_us < PULSE_SERVO_MIN_VALID_US)
++    return;
++
++  // Smooth with a median and reject outliers. A single bad reading is ignored,
++  // but if several consecutive outliers agree with each other the buffer has
++  // really moved, so adopt them instead of rejecting forever.
++  if (ps->servo_hist_count == PULSE_SERVO_WINDOW)
++    {
++      median_us = pulse_servo_median(ps->servo_hist, ps->servo_hist_count);
++      if (pulse_servo_abs(raw_us - median_us) > PULSE_SERVO_OUTLIER_US)
++	{
++	  if (ps->servo_outlier_count < PULSE_SERVO_OUTLIER_ACCEPT)
++	    ps->servo_outliers[ps->servo_outlier_count++] = raw_us;
++
++	  consistent = (ps->servo_outlier_count >= PULSE_SERVO_OUTLIER_ACCEPT);
++	  for (i = 1; consistent && i < ps->servo_outlier_count; i++)
++	    {
++	      if (pulse_servo_abs(ps->servo_outliers[i] - ps->servo_outliers[0]) > PULSE_SERVO_OUTLIER_US)
++		consistent = false;
++	    }
++
++	  if (!consistent)
++	    {
++	      if (ps->servo_outlier_count >= PULSE_SERVO_OUTLIER_ACCEPT)
++		{
++		  // Outliers disagree: drop the oldest and keep watching
++		  for (i = 1; i < ps->servo_outlier_count; i++)
++		    ps->servo_outliers[i - 1] = ps->servo_outliers[i];
++		  ps->servo_outlier_count--;
++		}
++	      return;
++	    }
++
++	  DPRINTF(E_INFO, L_LAUDIO,
++	    "Pulseaudio latency servo '%s': accepting step in latency, raw=%.1fms previous median=%.1fms\n",
++	    ps->devname, (double)raw_us / 1000.0, (double)median_us / 1000.0);
++
++	  for (i = 0; i < PULSE_SERVO_WINDOW; i++)
++	    ps->servo_hist[i] = raw_us;
++	  ps->servo_outlier_count = 0;
++	}
++      else
++	ps->servo_outlier_count = 0;
++    }
++
++  ps->servo_hist[ps->servo_hist_next] = raw_us;
++  ps->servo_hist_next = (ps->servo_hist_next + 1) % PULSE_SERVO_WINDOW;
++  if (ps->servo_hist_count < PULSE_SERVO_WINDOW)
++    ps->servo_hist_count++;
++
++  latency_us = pulse_servo_median(ps->servo_hist, ps->servo_hist_count);
++
++  // target_latency_us is the buffer (tlength) target; the measurement includes
++  // the sink latency, so add the sink latency to the target as well.
++  target_us = (int64_t)ps->target_latency_us + sink_us;
++
++  if (!ps->servo_armed)
++    {
++      if (now_ns - ps->servo_start_ns < PULSE_SERVO_WARMUP_NS || ps->servo_hist_count < PULSE_SERVO_WINDOW)
++	return;
++
++      ps->servo_armed = true;
++      DPRINTF(E_INFO, L_LAUDIO,
++	"Pulseaudio latency servo armed on '%s': latency=%.1fms target=%.1fms rate=%" PRIu32 "Hz\n",
++	ps->devname, (double)latency_us / 1000.0, (double)target_us / 1000.0, ps->nominal_rate);
++    }
++
++  error_us = latency_us - target_us;
++  abs_error_us = pulse_servo_abs(error_us);
++
++  // error_us < 0 (latency < target): buffer drained, aux is AHEAD -> lower rate to refill buffer
++  // error_us > 0 (latency > target): buffer too full, aux is BEHIND -> raise rate to drain buffer
++  // Inside the deadband keep the current rate: resetting to nominal would drop
++  // whatever constant correction is needed to match the sink clock.
++  if (abs_error_us < PULSE_SERVO_DEADBAND_US)
++    {
++      new_rate = ps->current_rate;
++    }
++  else
++    {
++      delta_hz = (error_us * (int64_t)ps->nominal_rate) / (1000000LL * PULSE_SERVO_TAU_S);
++      max_delta_hz = (int64_t)(ps->nominal_rate / PULSE_SERVO_MAX_PPM_DIV);
++      if (max_delta_hz < 1)
++	max_delta_hz = 1;
++
++      if (delta_hz > max_delta_hz)
++	delta_hz = max_delta_hz;
++      else if (delta_hz < -max_delta_hz)
++	delta_hz = -max_delta_hz;
++
++      new_rate = (uint32_t)((int64_t)ps->nominal_rate + delta_hz);
++    }
++
++  rate_diff = (new_rate > ps->current_rate) ? (new_rate - ps->current_rate) : (ps->current_rate - new_rate);
++
++  if (rate_diff >= 2)
++    {
++      o = pa_stream_update_sample_rate(ps->stream, new_rate, NULL, NULL);
++      if (!o)
++	{
++	  DPRINTF(E_WARN, L_LAUDIO, "Pulseaudio latency servo failed updating sample rate on '%s' to %" PRIu32 "Hz: %s\n",
++	    ps->devname, new_rate, pa_strerror(pa_context_errno(pulse.context)));
++	  return;
++	}
++      pa_operation_unref(o);
++
++      ps->current_rate = new_rate;
++    }
++
++  if (ps->servo_armed &&
++      (ps->last_servo_log_ns == 0 ||
++       (now_ns - ps->last_servo_log_ns) >= PULSE_SERVO_LOG_INTERVAL_NS ||
++       (abs_error_us >= 10000LL && (now_ns - ps->last_servo_log_ns) >= 10000000000ULL)))
++    {
++      DPRINTF(E_INFO, L_LAUDIO,
++	"Pulseaudio latency servo '%s': latency=%.1fms raw=%.1fms (buffer=%.1fms sink=%.1fms) target=%.1fms err=%+.1fms rate=%" PRIu32 "Hz\n",
++	ps->devname, (double)latency_us / 1000.0, (double)raw_us / 1000.0,
++	(double)buffer_us / 1000.0, (double)sink_us / 1000.0, (double)target_us / 1000.0,
++	(double)error_us / 1000.0, ps->current_rate);
++      ps->last_servo_log_ns = now_ns;
++    }
++}
++
+ static int
+ stream_open(struct pulse_session *ps, struct media_quality *quality, pa_stream_notify_cb_t cb)
+ {
+@@ -608,9 +912,12 @@
+ 
+   pa_stream_set_state_callback(ps->stream, cb, ps);
+ 
+-  flags = PA_STREAM_INTERPOLATE_TIMING | PA_STREAM_AUTO_TIMING_UPDATE;
++  flags = PA_STREAM_INTERPOLATE_TIMING | PA_STREAM_AUTO_TIMING_UPDATE | PA_STREAM_VARIABLE_RATE;
+ 
+   ps->attr.tlength   = STOB(ps->delay_ms * ss.rate / 1000, quality->bits_per_sample, quality->channels);
++  ps->nominal_rate = ss.rate;
++  ps->target_latency_us = pa_bytes_to_usec(ps->attr.tlength, &ss);
++  pulse_servo_reset(ps);
+   ps->attr.maxlength = 2 * ps->attr.tlength;
+   ps->attr.prebuf    = (uint32_t)-1;
+   ps->attr.minreq    = (uint32_t)-1;
+@@ -658,6 +965,7 @@
+ 
+   ps->state = PA_STREAM_TERMINATED;
+   ps->stream = NULL;
++  pulse_servo_reset(ps);
+ 
+   pa_threaded_mainloop_unlock(pulse.mainloop);
+ }
+@@ -722,6 +1030,8 @@
+       goto unlock;
+     }
+ 
++  pulse_servo_step(ps);
++
+  unlock:
+   pa_threaded_mainloop_unlock(pulse.mainloop);
+ }
+@@ -741,6 +1051,7 @@
+     }
+ 
+   pa_operation_unref(o);
++  pulse_servo_reset(ps);
+ 
+  unlock:
+   pa_threaded_mainloop_unlock(pulse.mainloop);
+@@ -821,6 +1132,14 @@
+     }
+   pa_operation_unref(o);
+ 
++  if (ps->nominal_rate > 0 && ps->current_rate != ps->nominal_rate)
++    {
++      o = pa_stream_update_sample_rate(ps->stream, ps->nominal_rate, NULL, NULL);
++      if (o)
++	pa_operation_unref(o);
++    }
++  pulse_servo_reset(ps);
++
+   pa_threaded_mainloop_unlock(pulse.mainloop);
+ 
+   return 1;
