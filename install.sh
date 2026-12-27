@@ -22,6 +22,9 @@ SKIP_BREW=0
 KEEP_CONFIG=0
 NO_START=0
 DEFER_CONFIG=0
+DEFER_SOLOIST_PAIR=0
+QUIET_SUMMARY=0
+CONNECT_DEVICE_NAME=""
 NONINTERACTIVE=0
 AGENTS_DIR="${HOME}/Library/LaunchAgents"
 TOTAL_STEPS=9
@@ -116,18 +119,136 @@ pause_enter() {
 
 # Replace YOUR_USER /Users/YOUR_USER/audio and Homebrew paths in a template.
 # Args: src dest
+resolve_device_name() {
+  local existing=""
+  # Preserve any custom name across upgrades; migrate the old generic default
+  # "SyncRoom" to the distinct per-Mac default while keeping pairing intact.
+  if [[ -f "${SOLOIST_PREFIX}/bin/start-soloist.sh" ]]; then
+    existing="$(python3 - "${SOLOIST_PREFIX}/bin/start-soloist.sh" <<'PY' 2>/dev/null || true
+import re, sys
+txt = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
+m = re.search(r'--device-name\s+"([^"]+)"', txt)
+if m:
+    name = m.group(1)
+    out = []
+    i = 0
+    while i < len(name):
+        if name[i] == chr(92) and i + 1 < len(name) and name[i + 1] in (chr(92), "$", chr(96)):
+            out.append(name[i + 1])
+            i += 2
+        else:
+            out.append(name[i])
+            i += 1
+    print("".join(out).strip())
+PY
+)"
+  fi
+  if [[ -z "${existing}" && -f "${CONFIG_PATH}" ]]; then
+    existing="$(python3 - "${CONFIG_PATH}" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    v = str(d.get("connect_device_name") or "").strip()
+    if v:
+        print(v)
+except Exception:
+    pass
+PY
+)"
+  fi
+  if [[ -n "${existing}" && "${existing}" != "SyncRoom" ]]; then
+    CONNECT_DEVICE_NAME="${existing}"
+    return 0
+  fi
+  local mac_name=""
+  mac_name="$(scutil --get ComputerName 2>/dev/null || hostname -s 2>/dev/null || true)"
+  mac_name="$(python3 - "${mac_name}" <<'PY' 2>/dev/null || true
+import re, sys
+s = sys.argv[1].replace("\u2019", "'").replace("\u2018", "'")
+s = re.sub(r'[\r\n\t"\\]+', " ", s).strip()
+s = re.sub(r"\s+", " ", s)
+print(s[:40])
+PY
+)"
+  if [[ -n "${mac_name}" ]]; then
+    CONNECT_DEVICE_NAME="SyncRoom (${mac_name})"
+  else
+    CONNECT_DEVICE_NAME="SyncRoom"
+  fi
+}
+
+sync_device_name_in_config() {
+  [[ -f "${CONFIG_PATH}" ]] || return 0
+  resolve_device_name
+  python3 - "${CONFIG_PATH}" "${CONNECT_DEVICE_NAME}" <<'PY'
+import json, os, sys
+cfg_path, dev_name = sys.argv[1], sys.argv[2]
+try:
+    data = json.load(open(cfg_path, encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+if not isinstance(data, dict):
+    sys.exit(0)
+cur = str(data.get("connect_device_name") or "").strip()
+if not cur or cur == "SyncRoom":
+    if cur != dev_name:
+        data["connect_device_name"] = dev_name
+        tmp = f"{cfg_path}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, cfg_path)
+        print(f"  migrated connect_device_name in {cfg_path}: {dev_name}")
+PY
+}
 render_template() {
   local src="$1"
   local dest="$2"
   local brew_bin
   brew_bin="$(brew --prefix)/bin"
-  # Prefer Apple Silicon brew path in templates; rewrite for the active prefix.
-  sed \
-    -e "s|YOUR_USER|${USER}|g" \
-    -e "s|/Users/YOUR_USER/audio|${PREFIX}|g" \
-    -e "s|/opt/homebrew/bin|${brew_bin}|g" \
-    -e "s|/usr/local/bin/node|${NODE_BIN}|g" \
-    "${src}" >"${dest}"
+  resolve_device_name
+  python3 -c '
+import sys
+src, dest, user, prefix, brew_bin, node_bin, dev_name = sys.argv[1:8]
+txt = open(src, encoding="utf-8").read()
+txt = txt.replace("/Users/YOUR_USER/audio", prefix)
+txt = txt.replace("YOUR_USER", user)
+txt = txt.replace("/opt/homebrew/bin", brew_bin)
+txt = txt.replace("/usr/local/bin/node", node_bin)
+safe_name = dev_name.replace(chr(92), chr(92) * 2).replace("$", chr(92) + "$").replace(chr(96), chr(92) + chr(96))
+txt = txt.replace("SYNCROOM_DEVICE_NAME", safe_name)
+open(dest, "w", encoding="utf-8").write(txt)
+' "${src}" "${dest}" "${USER}" "${PREFIX}" "${brew_bin}" "${NODE_BIN}" "${CONNECT_DEVICE_NAME}"
+}
+
+append_self_airplay_excludes() {
+  local conf="$1"
+  local comp_name local_host
+  comp_name="$(scutil --get ComputerName 2>/dev/null || true)"
+  local_host="$(scutil --get LocalHostName 2>/dev/null || true)"
+  python3 - "${conf}" "${comp_name}" "${local_host}" <<'PY'
+import sys
+conf, comp_name, local_host = sys.argv[1:4]
+txt = open(conf, encoding="utf-8").read()
+marker = "# SYNCROOM_SELF_AIRPLAY_EXCLUDES"
+if marker not in txt:
+    sys.exit(0)
+quote = chr(34)
+names = []
+for raw in (comp_name, local_host):
+    n = (raw or "").strip()
+    for ch in (quote, chr(92), "\r", "\n", "\t"):
+        n = n.replace(ch, "")
+    n = " ".join(n.split())
+    if n and n not in names:
+        names.append(n)
+blocks = []
+for n in names:
+    blocks.append("airplay " + quote + n + quote + " {\n\texclude = true\n}")
+replacement = "\n\n".join(blocks) if blocks else "# (no local ComputerName detected)"
+txt = txt.replace(marker, replacement)
+open(conf, "w", encoding="utf-8").write(txt)
+PY
 }
 
 launch_agent_label() {
@@ -212,6 +333,14 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || die "--agents-dir requires a directory"
       AGENTS_DIR="$2"
       shift 2
+      ;;
+    --defer-soloist-pair)
+      DEFER_SOLOIST_PAIR=1
+      shift
+      ;;
+    --quiet-summary)
+      QUIET_SUMMARY=1
+      shift
       ;;
     -h|--help)
       usage
@@ -532,12 +661,17 @@ fi
 OWNTONE_CONF="${OWNTONE_PREFIX}/etc/owntone.conf"
 if [[ -f "${OWNTONE_CONF}" ]]; then
   info "  keeping existing ${OWNTONE_CONF}"
+  # A fresh install that stopped before writing the exclude block leaves the
+  # marker behind; finish it on the next run without touching other settings.
+  if grep -q '^# SYNCROOM_SELF_AIRPLAY_EXCLUDES$' "${OWNTONE_CONF}"; then
+    append_self_airplay_excludes "${OWNTONE_CONF}"
+  fi
 else
   [[ -f "${REPO_ROOT}/templates/owntone.conf.example" ]] \
     || die "missing templates/owntone.conf.example"
   render_template "${REPO_ROOT}/templates/owntone.conf.example" "${OWNTONE_CONF}"
+  append_self_airplay_excludes "${OWNTONE_CONF}"
   info "  wrote ${OWNTONE_CONF}"
-  info "  Tip: example speaker exclude/offset blocks are placeholders — edit after discovery."
 fi
 
 # ---------------------------------------------------------------------------
@@ -949,29 +1083,44 @@ EOF
     rm -rf "${TMP_SOLOIST}"
   fi
 
-  if [[ "$SOLOIST_WAS_PRESENT" -eq 1 && "$KEEP_CONFIG" -eq 1 ]]; then
-    info "  Soloist already installed; keeping existing API key and pairing"
+  resolve_device_name
+  SOLOIST_HAS_DATA=0
+  if [[ -d "${SOLOIST_PREFIX}/data" ]] && [[ -n "$(ls -A "${SOLOIST_PREFIX}/data" 2>/dev/null)" ]]; then
+    SOLOIST_HAS_DATA=1
+  fi
+
+  if [[ "${DEFER_SOLOIST_PAIR}" -eq 1 ]]; then
+    info "  Soloist binary ready (device name: ${CONNECT_DEVICE_NAME}); pairing will run after services start"
+  elif [[ ( "$SOLOIST_WAS_PRESENT" -eq 1 || "$SOLOIST_HAS_DATA" -eq 1 ) && "$KEEP_CONFIG" -eq 1 ]]; then
+    info "  Soloist already configured (device name: ${CONNECT_DEVICE_NAME}); keeping existing API key and pairing"
+  elif [[ "$NONINTERACTIVE" -eq 1 ]]; then
+    info "  non-interactive: skipping Soloist API key and Spotify Connect pairing"
+    info "  Pair later with: syncroom pair"
   else
   cat <<EOF
-Soloist needs a Spotify Soloist API key (one-time). Opening the Spotify
-developer dashboard in your browser. Create or copy a Soloist-capable key,
-then return here — setup-api-key will prompt for it.
+
+Soloist needs a Spotify Soloist API key (one-time).
+Opening the Spotify developer dashboard in your browser. Create or copy a
+Soloist-capable key, then paste it below when setup-api-key prompts.
 EOF
   open "${SOLOIST_PORTAL_URL}" 2>/dev/null || info "  open ${SOLOIST_PORTAL_URL} in a browser"
 
   "${SOLOIST_BIN}" setup-api-key --data-dir "${SOLOIST_PREFIX}/data"
 
   cat <<EOF
-Next: pair Spotify Connect. Soloist will advertise itself as "SyncRoom".
-On your phone or Mac, open Spotify → Connect (device picker) → tap SyncRoom.
+
+Next: pair Spotify Connect.
+  1. Soloist will advertise this Mac as: "${CONNECT_DEVICE_NAME}"
+  2. Open Spotify on your phone or Mac -> Devices (Connect) -> tap "${CONNECT_DEVICE_NAME}"
+  3. Wait for pairing to finish (or press Ctrl-C to skip and run "syncroom pair" later)
 EOF
   # Foreground pair; user completes in Spotify, then Ctrl-C or the command exits.
   set +e
-  "${SOLOIST_BIN}" -n "SyncRoom" --data-dir "${SOLOIST_PREFIX}/data" --pair
+  "${SOLOIST_BIN}" -n "${CONNECT_DEVICE_NAME}" --data-dir "${SOLOIST_PREFIX}/data" --pair
   pair_status=$?
   set -e
   if [[ "${pair_status}" -ne 0 ]]; then
-    info "  soloist --pair exited with status ${pair_status} (continuing; you can re-pair later)"
+    info "  soloist --pair exited with status ${pair_status} (continuing; you can re-pair later with: syncroom pair)"
   else
     info "  Soloist pairing finished"
   fi
@@ -1132,6 +1281,7 @@ if [[ -f "${CONFIG_PATH}" ]]; then
   if [[ "$KEEP_CONFIG" -eq 1 ]]; then
     WRITE_CONFIG=0
     info "  keeping existing ${CONFIG_PATH} (--keep-config)"
+    sync_device_name_in_config
   elif ask_confirm "${CONFIG_PATH} already exists. Overwrite with auto-discovered speakers?"; then
     WRITE_CONFIG=1
   else
@@ -1150,9 +1300,11 @@ if [[ "${WRITE_CONFIG}" -eq 1 ]]; then
     OUTPUTS_JSON="$(curl -fsS --max-time 5 "http://127.0.0.1:3689/api/outputs")"
   fi
 
+  resolve_device_name
   CONFIG_PATH="${CONFIG_PATH}" \
   OWNTONE_PREFIX="${OWNTONE_PREFIX}" \
   USER_NAME="${USER}" \
+  CONNECT_DEVICE_NAME="${CONNECT_DEVICE_NAME}" \
   OUTPUTS_JSON="${OUTPUTS_JSON}" \
   "${NODE_BIN}" <<'NODE'
 const fs = require("fs");
@@ -1178,13 +1330,14 @@ const config = {
   airplay_probe_port: 7000,
   airplay_probe_label: airplay ? airplay.name : "AirPlay receiver",
   owntone_launchd_label: "com." + user + ".owntone",
-  connect_device_name: "SyncRoom",
+  connect_device_name: process.env.CONNECT_DEVICE_NAME || "SyncRoom",
+  hide_self_airplay: true,
   auto_pause_idle_sec: 20,
   owntone_log_path: pathJoin(owntonePrefix, "var/log/owntone.log"),
   presets: {
-    "whole-home": {
-      label: "Whole Home",
-      outputs: names.length ? names : [],
+    "all-speakers": {
+      label: "All Speakers",
+      outputs: ["*"],
     },
   },
 };
@@ -1202,6 +1355,7 @@ NODE
   fi
 fi
 
+if [[ "${QUIET_SUMMARY}" -eq 0 ]]; then
 LAN_IP="$(ipconfig getifaddr en0 2>/dev/null || true)"
 if [[ -z "${LAN_IP}" ]]; then
   LAN_IP="$(ipconfig getifaddr en1 2>/dev/null || true)"
@@ -1224,6 +1378,7 @@ echo
 echo "Optional: tune speaker offsets with the click-sync tools:"
 echo "  python3 ${REPO_ROOT}/calibration/generate-click-sync.py"
 echo "  python3 ${REPO_ROOT}/calibration/measure-sync.py <recording> --trace"
+fi
 
 # Record the files this install owns, so "syncroom uninstall" can remove only
 # those and leave anything else under the prefix alone. Entries from an earlier
@@ -1296,7 +1451,9 @@ write_install_manifest() {
 }
 write_install_manifest
 
+if [[ "${QUIET_SUMMARY}" -eq 0 ]]; then
 echo
 echo "Uninstall later with:  ${REPO_ROOT}/uninstall.sh"
 echo "  (removes only the files SyncRoom installed; add --purge to remove config too)"
 echo
+fi

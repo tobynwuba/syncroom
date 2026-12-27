@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createIdleController } from "./lib/sync-health.mjs";
-import { loadConfig } from "./lib/config.mjs";
+import { loadConfig, normalizePresetsObject, savePresetsToConfig, saveDeviceNameToConfig, updateSoloistDeviceNameScript } from "./lib/config.mjs";
 import { createOwntoneClient } from "./lib/owntone.mjs";
 import { createSoloistClient, extractArtwork, pickSoloistCover } from "./lib/soloist.mjs";
 import { buildUnifiedState as buildUnifiedStateFrom } from "./lib/unified-state.mjs";
@@ -38,13 +38,18 @@ const PUBLIC_DIR = path.join(__dirname, "public");
 
 const config = loadConfig(__dirname);
 const {
+  CONFIG_PATH,
   PORT,
   HOST,
-  CONNECT_DEVICE_NAME,
   AUTO_PAUSE_IDLE_SEC,
   OWNTONE_LOG_PATH,
-  PRESET_CONFIG,
+  HIDE_SELF_AIRPLAY,
+  LOCAL_MAC_NAMES,
 } = config;
+
+let connectDeviceName = config.CONNECT_DEVICE_NAME;
+let presetConfig = { ...config.PRESET_CONFIG };
+let lastConfigMtimeMs = config.configMtimeMs || 0;
 
 function log(...args) {
   console.log(new Date().toISOString(), ...args);
@@ -75,7 +80,7 @@ const state = {
     position_ms: 0,
     position_updated_at: null,
     volume: null,
-    device_name: CONNECT_DEVICE_NAME,
+    device_name: connectDeviceName,
     audio_quality: null,
     shuffle: false,
     repeat: "off",
@@ -133,13 +138,15 @@ let auxDriftMonitor = null;
 function buildUnifiedState() {
   return {
     ...buildUnifiedStateFrom({
-    state,
-    connectDeviceName: CONNECT_DEVICE_NAME,
-    presetConfig: PRESET_CONFIG,
-    currentQueueItem: () => owntone.currentQueueItem(),
-    isPipeItem: (item) => owntone.isPipeItem(item),
-    syncHealthPayload: () => owntone.syncHealthPayload(),
-    karaokeSnapshot: karaoke.snapshot(),
+      state,
+      connectDeviceName,
+      presetConfig,
+      currentQueueItem: () => owntone.currentQueueItem(),
+      isPipeItem: (item) => owntone.isPipeItem(item),
+      syncHealthPayload: () => owntone.syncHealthPayload(),
+      karaokeSnapshot: karaoke.snapshot(),
+      hideSelfAirPlay: HIDE_SELF_AIRPLAY,
+      localMacNames: LOCAL_MAC_NAMES,
     }),
     auxDrift: auxDriftMonitor
       ? auxDriftMonitor.snapshot()
@@ -159,20 +166,66 @@ function buildUnifiedState() {
 }
 
 function broadcastState() {
-  if (sseClients.size === 0) return;
   const payload = "event: state\ndata: " + JSON.stringify(buildUnifiedState()) + "\n\n";
   for (const res of sseClients) {
-    try {
-      res.write(payload);
-    } catch {
-      sseClients.delete(res);
-    }
+    try { res.write(payload); } catch { sseClients.delete(res); }
   }
 }
 
-// Aux drift reference: the same buffer target OwnTone's pulse.c servo holds,
-// start_buffer_ms (owntone.conf, default 2250) + the PulseAudio output offset_ms.
-// owntone.conf sits next to the log: <prefix>/var/log/owntone.log -> <prefix>/etc/owntone.conf.
+function savePresets(nextPresets) {
+  const mtime = savePresetsToConfig(CONFIG_PATH, nextPresets);
+  lastConfigMtimeMs = mtime;
+  presetConfig = { ...nextPresets };
+}
+
+function saveDeviceName(nextName) {
+  const mtime = saveDeviceNameToConfig(CONFIG_PATH, nextName);
+  lastConfigMtimeMs = mtime;
+  const scriptRes = updateSoloistDeviceNameScript(config.SOLOIST_SCRIPT_PATH, nextName);
+  connectDeviceName = nextName;
+  state.spotify.device_name = nextName;
+  return { scriptUpdated: Boolean(scriptRes.updated) };
+}
+
+function pollConfigFile() {
+  try {
+    if (!fs.existsSync(CONFIG_PATH)) return;
+    const stat = fs.statSync(CONFIG_PATH);
+    if (stat.mtimeMs === lastConfigMtimeMs) return;
+    const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+    lastConfigMtimeMs = stat.mtimeMs;
+    if (raw && typeof raw === "object") {
+      if (raw.presets && typeof raw.presets === "object" && !Array.isArray(raw.presets)) {
+        presetConfig = normalizePresetsObject(raw.presets);
+      }
+      if (typeof raw.connect_device_name === "string" && raw.connect_device_name.trim()) {
+        connectDeviceName = raw.connect_device_name.trim();
+        if (!state.spotify.connected) state.spotify.device_name = connectDeviceName;
+      }
+      log("[Config] Reloaded", CONFIG_PATH);
+      broadcastState();
+    }
+  } catch (err) {
+    log("[Config] Reload failed:", err.message);
+  }
+}
+
+const owntone = createOwntoneClient({
+  baseUrl: config.OWNTONE_BASE,
+  state,
+  log,
+  broadcastState,
+  idleController,
+  autoPauseIdleSec: AUTO_PAUSE_IDLE_SEC,
+  owntoneLogPath: OWNTONE_LOG_PATH,
+  getResyncInFlight: () => resyncInFlight,
+  setResyncInFlight: (v) => { resyncInFlight = v; },
+  notePlayerStateTransition,
+  clearSlipDetected,
+  buildUnifiedState,
+  onResync: () => auxDriftMonitor.noteResync(),
+});
+
 const OWNTONE_CONF_PATH =
   process.env.OWNTONE_CONF_PATH ||
   path.join(path.dirname(OWNTONE_LOG_PATH), "..", "..", "etc", "owntone.conf");
@@ -203,24 +256,6 @@ auxDriftMonitor = createAuxDriftMonitor({
   getBufferTargetMs: auxBufferTargetMs,
 });
 
-const owntone = createOwntoneClient({
-  baseUrl: config.OWNTONE_BASE,
-  state,
-  log,
-  broadcastState,
-  idleController,
-  autoPauseIdleSec: AUTO_PAUSE_IDLE_SEC,
-  owntoneLogPath: OWNTONE_LOG_PATH,
-  getResyncInFlight: () => resyncInFlight,
-  setResyncInFlight: (v) => {
-    resyncInFlight = v;
-  },
-  notePlayerStateTransition,
-  clearSlipDetected,
-  buildUnifiedState,
-  onResync: () => auxDriftMonitor.noteResync(),
-});
-
 const soloist = createSoloistClient({
   host: config.SOLOIST_WS_HOST,
   port: config.SOLOIST_WS_PORT,
@@ -230,7 +265,7 @@ const soloist = createSoloistClient({
   onAfterUpdate: () => owntone.tickIdleController(),
 });
 
-const handleSoloistMessage = soloist.handleSoloistMessage;
+const { handleSoloistMessage } = soloist;
 
 const server = createHttpServer({
   publicDir: PUBLIC_DIR,
@@ -241,34 +276,37 @@ const server = createHttpServer({
   owntone,
   soloist,
   karaoke,
+  getPresetConfig: () => presetConfig,
+  savePresets,
+  saveDeviceName,
+  broadcastState,
   config,
 });
 
+// ---------------------------------------------------------------------------
+// Startup
+// ---------------------------------------------------------------------------
 async function main() {
+  log("Starting SyncRoom UI server...");
   await owntone.refreshOwnTone(true);
   const wsPort = state.owntone.config?.websocket_port || 3688;
   owntone.startOwnToneWS(wsPort);
   soloist.soloistWS.start();
   owntone.checkBlackHoleSampleRate();
-
-  const logInit = owntone.logTailer.init();
-  if (logInit.missing) {
-    log("[SyncHealth] OwnTone log not found yet (will retry):", OWNTONE_LOG_PATH);
-  } else {
-    log("[SyncHealth] Tailing OwnTone log from EOF:", OWNTONE_LOG_PATH, "offset=" + logInit.offset);
+  log("[SyncHealth] Watching OwnTone log for underruns:", OWNTONE_LOG_PATH);
+  if (HIDE_SELF_AIRPLAY && LOCAL_MAC_NAMES.length) {
+    log("[Outputs] Hiding local Mac AirPlay receiver(s):", LOCAL_MAC_NAMES.join(", "));
   }
 
+  // Periodic background polls (fallback if WS notifications are missed)
   setInterval(() => owntone.refreshOwnTone(false), 5000);
-  // PulseAudio aux latency drift logger: samples pactl every 10 s only while
-  // OwnTone is playing and the PulseAudio (Mac mini aux) output is selected.
+  setInterval(pollConfigFile, 3000);
   setInterval(() => {
     auxDriftMonitor.tick().catch((err) => log("[AuxDrift] tick failed:", err.message));
   }, AUX_DRIFT_POLL_MS);
   log("[AuxDrift] Initialized: polling pactl every " + AUX_DRIFT_POLL_MS / 1000 + " s while OwnTone plays with the PulseAudio aux output selected");
   setInterval(() => owntone.checkBlackHoleSampleRate(), 60000);
   setInterval(owntone.pollOwntoneLog, 2000);
-  // Karaoke status is written by the bridge/worker; poll so SSE clients see
-  // loading -> active / error without requiring another UI action.
   let lastKaraokeFingerprint = "";
   setInterval(() => {
     const snap = karaoke.snapshot();

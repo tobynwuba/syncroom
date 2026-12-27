@@ -1,6 +1,6 @@
 # OwnTone 29.4 example config for the syncroom stack.
-# Copy to ~/audio/owntone/etc/owntone.conf and replace YOUR_USER and the speaker
-# names with your own (names are the ones OwnTone reports for each output).
+# Copy to ~/audio/owntone/etc/owntone.conf and replace YOUR_USER with your
+# macOS username. Add speaker exclude/offset blocks below if needed.
 general {
 	uid = "YOUR_USER"
 	logfile = "/Users/YOUR_USER/audio/owntone/var/log/owntone.log"
@@ -20,47 +20,35 @@ library {
 	pipe_autostart = true
 }
 
-# Local output: the aux/headphone jack, played through PulseAudio.
+# Local output: this Mac's default audio output (built-in speakers or aux/headphone
+# jack), played through PulseAudio.
 # offset_ms is in milliseconds; negative plays this output earlier.
 # Put per-output offsets here rather than only in the web UI: offsets edited in
 # the web UI are not written to this file and are lost if OwnTone exits uncleanly.
 audio {
-	nickname = "Aux Speaker"
+	nickname = "This Mac (Local)"
 	type = "pulseaudio"
 	offset_ms = -6
 }
 
-# The AirPlay 2 speaker used as the sync reference (offset 0).
-# Uncomment and adjust if you want to pin its offset explicitly.
-# airplay "Living Room Speakers" {
+# Hide this Mac's own AirPlay receiver so you use "This Mac (Local)" instead
+# of looping AirPlay back to the same machine. install.sh appends an exclude
+# block for this Mac's ComputerName automatically on a fresh install.
+# SYNCROOM_SELF_AIRPLAY_EXCLUDES
+
+# Optional examples for excluding duplicate protocols or tuning offsets:
+#
+# airplay "My Speaker" {
 # 	offset_ms = 0
 # }
-
-# Hide AirPlay and Chromecast targets that should not appear as outputs,
-# for example the Mac itself or laptops on the network.
-airplay "Mac mini" {
-	exclude = true
-}
-
-airplay "Mac mini (2)" {
-	exclude = true
-}
-
-airplay "Example Laptop" {
-	exclude = true
-}
-
-# A speaker that speaks both protocols shows up twice; keep the protocol you use.
-chromecast "Living Room Speakers" {
-	exclude = true
-}
-
-chromecast "Living Room Group" {
-	exclude = true
-}
-
-# Chromecast speakers usually need a larger negative offset than local or
-# AirPlay 2 outputs. Measure yours with calibration/measure-sync.py.
-chromecast "Bedroom Speaker" {
-	offset_ms = -155
-}
+#
+# # If a speaker advertises both AirPlay 2 and Chromecast, exclude the one you don't use:
+# chromecast "My Speaker" {
+# 	exclude = true
+# }
+#
+# # Chromecast speakers often need a larger negative offset than AirPlay 2 or local outputs.
+# # Measure yours with calibration/measure-sync.py.
+# chromecast "Other Room Speaker" {
+# 	offset_ms = -155
+# }

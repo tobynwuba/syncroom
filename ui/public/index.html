@@ -196,7 +196,11 @@
             <div class="card presets-card">
               <div class="section-head">
                 <h2>Room Presets</h2>
-                <span id="active-count" class="muted mono">0 active</span>
+                <div class="preset-head-actions">
+                  <span id="active-count" class="muted mono">0 active</span>
+                  <button id="edit-presets-btn" class="text-btn" type="button">Edit</button>
+                  <button id="new-preset-btn" class="text-btn" type="button">+ New</button>
+                </div>
               </div>
               <div id="presets-grid" class="presets-grid"></div>
             </div>
@@ -259,6 +263,18 @@
 
       <div class="drawer-section">
         <div class="section-head">
+          <h4>Spotify Connect Name</h4>
+        </div>
+        <p class="hint">How this Mac appears in Spotify. Saving updates Soloist right away and keeps your pairing.</p>
+        <form id="device-name-form" class="device-name-form">
+          <input id="device-name-input" class="text-input" type="text" maxlength="60" placeholder="SyncRoom (My Mac)" autocomplete="off" />
+          <button id="save-device-name-btn" class="primary-btn" type="submit">Save</button>
+        </form>
+        <div id="device-name-status" class="muted hidden"></div>
+      </div>
+
+      <div class="drawer-section">
+        <div class="section-head">
           <h4>Speaker Sync Offsets</h4>
           <span class="muted mono">ms</span>
         </div>
@@ -289,6 +305,42 @@
           </button>
         </div>
       </div>
+    </div>
+  </div>
+
+
+  <!-- Preset Editor Modal -->
+  <div id="preset-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="preset-modal-title">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <div>
+          <h3 id="preset-modal-title">New Preset</h3>
+          <div class="muted">Choose a name and which speakers belong to it</div>
+        </div>
+        <button id="close-preset-modal" class="close-btn" type="button" aria-label="Close">&times;</button>
+      </div>
+      <form id="preset-form" class="preset-form">
+        <label class="field-label" for="preset-name-input">Preset name</label>
+        <input id="preset-name-input" class="text-input" type="text" maxlength="60" placeholder="e.g. Living Room" autocomplete="off" required />
+
+        <div class="preset-speakers-head">
+          <span class="field-label">Speakers</span>
+          <div class="preset-quick-links">
+            <button id="preset-use-active-btn" class="text-btn" type="button">Use active</button>
+            <button id="preset-select-all-btn" class="text-btn" type="button">Select all</button>
+          </div>
+        </div>
+        <div id="preset-speakers-list" class="preset-speakers-list"></div>
+        <div id="preset-form-error" class="form-error hidden" role="alert"></div>
+
+        <div class="preset-form-actions">
+          <button id="preset-delete-btn" class="danger-btn preset-delete-btn hidden" type="button">Delete</button>
+          <div class="preset-form-right">
+            <button id="preset-cancel-btn" class="pill-btn" type="button">Cancel</button>
+            <button id="preset-save-btn" class="primary-btn" type="submit">Save Preset</button>
+          </div>
+        </div>
+      </form>
     </div>
   </div>
 

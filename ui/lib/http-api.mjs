@@ -5,7 +5,8 @@ import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { fetchAllowedArtwork } from "./artwork-proxy.mjs";
 import { probeAirPlayReceiver } from "./airplay-probe.mjs";
-import { resolvePresets } from "./unified-state.mjs";
+import { filterVisibleOutputs, resolvePresets } from "./unified-state.mjs";
+import { slugifyPresetId, validatePresetInput, validateDeviceName } from "./config.mjs";
 
 const ASSET_VERSION_FILES = ["styles.css", "album-art.js", "app.js"];
 const ASSET_URL_RE = /(\/(?:styles\.css|album-art\.js|app\.js))(?=["'\s>])/g;
@@ -82,14 +83,13 @@ export function applyAppJsCacheBust(jsSource, version) {
 
 function resolvePublicPath(pathname, publicDir) {
   let rel = pathname === "/" ? "/index.html" : pathname;
-  rel = path.normalize(rel).replace(/^(\.\.[/\\])+/, "");
+  rel = path.normalize(rel).replace(/^(\.\.\/\\)+/, "").replace(/^(\.\.\/+)+/, "");
   const fullPath = path.join(publicDir, rel);
   if (!fullPath.startsWith(publicDir)) return null;
   return { rel, fullPath };
 }
 
 function serveStatic(res, pathname, publicDir) {
-  // pathname comes from URL.pathname, so ?v= query strings are already stripped.
   const resolved = resolvePublicPath(pathname, publicDir);
   if (!resolved) {
     res.writeHead(403);
@@ -122,8 +122,6 @@ function serveStatic(res, pathname, publicDir) {
 
     res.writeHead(200, {
       "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
-      // index.html: never cache so clients always get fresh ?v= asset URLs.
-      // other static files: revalidate so a pull is picked up after HTML refresh.
       "Cache-Control": cacheControl,
     });
     res.end(body);
@@ -148,6 +146,106 @@ function pgrepCheck(pattern) {
 }
 
 /**
+ * Read the last few KB of a log file (best-effort) so we can explain why
+ * OwnTone rejected a speaker action instead of returning a bare HTTP 400.
+ */
+export function readRecentLogTail(logPath, maxBytes = 4096) {
+  if (!logPath) return "";
+  try {
+    const stat = fs.statSync(logPath);
+    const start = Math.max(0, stat.size - maxBytes);
+    const fd = fs.openSync(logPath, "r");
+    try {
+      const buf = Buffer.alloc(stat.size - start);
+      fs.readSync(fd, buf, 0, buf.length, start);
+      return buf.toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Turn an OwnTone output error (typically HTTP 400 with empty body) into a
+ * clear, actionable message + error code for the UI.
+ */
+export function diagnoseOutputFailure({ output = null, logTail = "", action = "select", status = 400 } = {}) {
+  const name = output?.name || "This speaker";
+  const lines = String(logTail || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(-25);
+  const recent = lines.join("\n");
+
+  if (action === "pin") {
+    return {
+      code: "pin_failed",
+      error: "AirPlay pairing failed for " + name + ". Check the PIN shown on that device and try again.",
+    };
+  }
+
+  if (output?.needs_auth_key || output?.requires_auth) {
+    return {
+      code: "needs_pairing",
+      error: name + " requires AirPlay pairing. Enter the PIN shown on that device to pair.",
+    };
+  }
+
+  if (output?.has_password) {
+    return {
+      code: "password_required",
+      error: name + " requires an AirPlay password. Add its password in owntone.conf.",
+    };
+  }
+
+  if (/requires?\s+(?:pin|auth|verification)|pair[-_ ]?(?:setup|verify)|verification failed|401|403\s+forbidden/i.test(recent)) {
+    return {
+      code: "needs_pairing",
+      error: name + " requires AirPlay verification or pairing. Enter the PIN shown on that device, or allow Everyone in its AirPlay Receiver settings.",
+    };
+  }
+
+  if (/Operation not permitted|EPERM|No route to host|EHOSTUNREACH|Network is unreachable/i.test(recent)) {
+    return {
+      code: "local_network",
+      error:
+        "OwnTone could not reach " +
+        name +
+        " on the local network. Allow owntone in System Settings > Privacy & Security > Local Network, then try again.",
+    };
+  }
+
+  if (/busy|prevent-playback/i.test(recent)) {
+    return {
+      code: "busy",
+      error: name + " is currently busy or in use by another source.",
+    };
+  }
+
+  if (/Connection refused|timed out|ETIMEDOUT|ECONNREFUSED|Could not connect/i.test(recent)) {
+    return {
+      code: "unreachable",
+      error: "Could not connect to " + name + ". Check that it is powered on and on the same network.",
+    };
+  }
+
+  if (action === "select") {
+    return {
+      code: "enable_failed",
+      error: "OwnTone could not activate " + name + " (HTTP " + status + "). It may require AirPlay pairing or Local Network permission.",
+    };
+  }
+
+  return {
+    code: "output_error",
+    error: "OwnTone rejected the change for " + name + " (HTTP " + status + ").",
+  };
+}
+
+/**
  * Create the SyncRoom HTTP server (API routes, SSE, artwork proxy, static files).
  */
 export function createHttpServer({
@@ -159,10 +257,18 @@ export function createHttpServer({
   owntone,
   soloist,
   karaoke = null,
+  getPresetConfig = null,
+  savePresets = null,
+  saveDeviceName = null,
+  broadcastState = null,
   config: {
     OWNTONE_BASE,
     OWNTONE_LAUNCHD_LABEL,
+    SOLOIST_LAUNCHD_LABEL = "",
+    OWNTONE_LOG_PATH = "",
     PRESET_CONFIG,
+    HIDE_SELF_AIRPLAY = true,
+    LOCAL_MAC_NAMES = [],
     SOLOIST_WS_HOST,
     SOLOIST_WS_PORT,
     AIRPLAY_PROBE_HOST,
@@ -170,6 +276,17 @@ export function createHttpServer({
     AIRPLAY_PROBE_LABEL,
   },
 }) {
+  function currentPresets() {
+    return typeof getPresetConfig === "function" ? getPresetConfig() : PRESET_CONFIG;
+  }
+
+  function visibleOutputs() {
+    return filterVisibleOutputs(state.owntone.outputs, {
+      hideSelfAirPlay: HIDE_SELF_AIRPLAY,
+      localMacNames: LOCAL_MAC_NAMES,
+    });
+  }
+
   async function getHealthReport() {
     const [owntoneProc, pulseProc, soloistProc, bhCapProc, bhBridgeProc, airplayProbe] =
       await Promise.all([
@@ -210,30 +327,106 @@ export function createHttpServer({
   }
 
   async function applyPreset(name) {
-    if (!PRESET_CONFIG[name]) return { ok: false, status: 404, error: "Unknown preset: " + name };
+    const presets = currentPresets();
+    if (!presets[name]) return { ok: false, status: 404, error: "Unknown preset: " + name };
     await owntone.refreshOwnTone(false);
-    const preset = resolvePresets(state.owntone.outputs, PRESET_CONFIG)[name];
-    if (!preset.outputs.length) {
-      return { ok: false, status: 409, error: "None of the outputs in preset " + name + " are known to OwnTone" };
+    const outputs = visibleOutputs();
+    const preset = resolvePresets(outputs, presets)[name];
+    if (!preset || !preset.outputs.length) {
+      return {
+        ok: false,
+        status: 409,
+        error: "None of the speakers in preset \"" + presets[name].label + "\" are currently available in OwnTone.",
+      };
     }
     const res = await owntone.owntoneFetch("/api/outputs/set", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ outputs: preset.outputs }),
     });
+    const targetSet = new Set(preset.outputs.map(String));
+    const label = presets[name].label;
     if (!res.ok) {
-      const targetSet = new Set(preset.outputs);
-      await Promise.all(
-        state.owntone.outputs.map((o) =>
-          owntone.owntoneFetch("/api/outputs/" + encodeURIComponent(o.id), {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ selected: targetSet.has(String(o.id)) }),
-          })
-        )
+      // Fall back to switching each output individually, then check the result
+      // instead of assuming it worked.
+      const results = await Promise.all(
+        outputs.map(async (o) => {
+          const want = targetSet.has(String(o.id));
+          if (Boolean(o.selected) === want) return { output: o, ok: true, skipped: true };
+          try {
+            const one = await owntone.owntoneFetch("/api/outputs/" + encodeURIComponent(o.id), {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ selected: want }),
+            });
+            return { output: o, ok: Boolean(one.ok), status: one.status, want };
+          } catch (err) {
+            return { output: o, ok: false, status: 0, want, error: err.message };
+          }
+        })
       );
+      await owntone.refreshOwnTone(false);
+      const after = new Map(visibleOutputs().map((o) => [String(o.id), o]));
+      const failed = [];
+      for (const r of results) {
+        const id = String(r.output.id);
+        const want = targetSet.has(id);
+        const now = after.get(id);
+        const selectedNow = now ? Boolean(now.selected) : Boolean(r.output.selected);
+        if (!r.ok || selectedNow !== want) {
+          failed.push({ id, name: r.output.name, output: now || r.output, status: r.status || res.status, want });
+        }
+      }
+      // Target speakers that are no longer reported cannot have been enabled.
+      for (const id of targetSet) {
+        if (!after.has(id) && !failed.some((f) => f.id === id)) {
+          failed.push({ id, name: id, output: null, status: res.status, want: true });
+        }
+      }
+      if (failed.length) {
+        const logTail = readRecentLogTail(OWNTONE_LOG_PATH);
+        const first = failed.find((f) => f.want) || failed[0];
+        const diag = diagnoseOutputFailure({
+          output: first.output || { name: first.name },
+          logTail,
+          action: first.want ? "select" : "update",
+          status: first.status,
+        });
+        const names = failed.map((f) => f.name).join(", ");
+        log("[Preset] Failed", name, "outputs:", names);
+        return {
+          ok: false,
+          status: 502,
+          preset: name,
+          code: diag.code,
+          error: "Could not apply preset \"" + label + "\" for: " + names + ". " + diag.error,
+          failed_outputs: failed.map((f) => ({ id: f.id, name: f.name })),
+          state: buildUnifiedState(),
+        };
+      }
+      return { ok: true, status: 200, preset: name, state: buildUnifiedState() };
     }
     await owntone.refreshOwnTone(false);
+    const afterSet = visibleOutputs();
+    const missing = afterSet.filter((o) => targetSet.has(String(o.id)) && !o.selected);
+    if (missing.length) {
+      const names = missing.map((o) => o.name).join(", ");
+      const diag = diagnoseOutputFailure({
+        output: missing[0],
+        logTail: readRecentLogTail(OWNTONE_LOG_PATH),
+        action: "select",
+        status: res.status,
+      });
+      return {
+        ok: false,
+        status: 502,
+        preset: name,
+        code: diag.code,
+        error: "Could not apply preset \"" + label + "\" for: " + names + ". " + diag.error,
+        failed_outputs: missing.map((o) => ({ id: String(o.id), name: o.name })),
+        state: buildUnifiedState(),
+      };
+    }
     return { ok: true, status: 200, preset: name, state: buildUnifiedState() };
   }
 
@@ -321,6 +514,61 @@ export function createHttpServer({
         });
       }
 
+
+      if (method === "PUT" && pathname === "/api/settings/device-name") {
+        if (typeof saveDeviceName !== "function") {
+          return sendJSON(res, 501, { ok: false, error: "Changing the Spotify device name is not enabled" });
+        }
+        const body = await readBody(req);
+        const checked = validateDeviceName(body.device_name);
+        if (!checked.ok) {
+          return sendJSON(res, 400, { ok: false, error: checked.error });
+        }
+        const saved = saveDeviceName(checked.deviceName);
+        if (typeof broadcastState === "function") broadcastState();
+
+        // Restart Soloist LaunchAgent if present so Spotify Connect advertises
+        // the new name immediately while keeping existing pairing data.
+        const restartTarget = SOLOIST_LAUNCHD_LABEL
+          ? "gui/" + process.getuid() + "/" + SOLOIST_LAUNCHD_LABEL
+          : null;
+        if (!restartTarget || process.platform !== "darwin") {
+          return sendJSON(res, 200, {
+            ok: true,
+            device_name: checked.deviceName,
+            script_updated: Boolean(saved?.scriptUpdated),
+            soloist_restarted: false,
+            state: buildUnifiedState(),
+          });
+        }
+        return execFile(
+          "/bin/launchctl",
+          ["kickstart", "-k", restartTarget],
+          { timeout: 10000 },
+          (err, stdout, stderr) => {
+            if (err) {
+              log("[Settings] Saved device name, but Soloist restart failed:", err.message, stderr);
+              return sendJSON(res, 200, {
+                ok: true,
+                device_name: checked.deviceName,
+                script_updated: Boolean(saved?.scriptUpdated),
+                soloist_restarted: false,
+                warning: "Saved name, but Soloist was not running to restart automatically.",
+                state: buildUnifiedState(),
+              });
+            }
+            log("[Settings] Updated Spotify Connect device name to:", checked.deviceName);
+            return sendJSON(res, 200, {
+              ok: true,
+              device_name: checked.deviceName,
+              script_updated: Boolean(saved?.scriptUpdated),
+              soloist_restarted: true,
+              state: buildUnifiedState(),
+            });
+          }
+        );
+      }
+
       if (method === "POST" && pathname === "/api/actions/restart-owntone") {
         const uid = process.getuid();
         const target = "gui/" + uid + "/" + OWNTONE_LAUNCHD_LABEL;
@@ -344,10 +592,58 @@ export function createHttpServer({
         );
       }
 
+      // Preset CRUD: create, update, delete, apply
+      if (method === "POST" && pathname === "/api/presets") {
+        if (typeof savePresets !== "function") {
+          return sendJSON(res, 501, { ok: false, error: "Saving presets is not enabled" });
+        }
+        const body = await readBody(req);
+        const checked = validatePresetInput(body);
+        if (!checked.ok) return sendJSON(res, 400, { ok: false, error: checked.error });
+        const presets = { ...currentPresets() };
+        const id = slugifyPresetId(checked.preset.label, presets);
+        presets[id] = checked.preset;
+        savePresets(presets);
+        if (typeof broadcastState === "function") broadcastState();
+        return sendJSON(res, 201, { ok: true, id, preset: checked.preset, state: buildUnifiedState() });
+      }
+
       const presetMatch = pathname.match(/^\/api\/presets\/([a-z0-9-]+)$/);
-      if (method === "POST" && presetMatch) {
-        const result = await applyPreset(presetMatch[1]);
-        return sendJSON(res, result.status, result);
+      if (presetMatch) {
+        const presetId = presetMatch[1];
+        if (method === "POST") {
+          const result = await applyPreset(presetId);
+          return sendJSON(res, result.status, result);
+        }
+        if (method === "PUT") {
+          if (typeof savePresets !== "function") {
+            return sendJSON(res, 501, { ok: false, error: "Saving presets is not enabled" });
+          }
+          const presets = { ...currentPresets() };
+          if (!presets[presetId]) {
+            return sendJSON(res, 404, { ok: false, error: "Unknown preset: " + presetId });
+          }
+          const body = await readBody(req);
+          const checked = validatePresetInput(body);
+          if (!checked.ok) return sendJSON(res, 400, { ok: false, error: checked.error });
+          presets[presetId] = checked.preset;
+          savePresets(presets);
+          if (typeof broadcastState === "function") broadcastState();
+          return sendJSON(res, 200, { ok: true, id: presetId, preset: checked.preset, state: buildUnifiedState() });
+        }
+        if (method === "DELETE") {
+          if (typeof savePresets !== "function") {
+            return sendJSON(res, 501, { ok: false, error: "Saving presets is not enabled" });
+          }
+          const presets = { ...currentPresets() };
+          if (!presets[presetId]) {
+            return sendJSON(res, 404, { ok: false, error: "Unknown preset: " + presetId });
+          }
+          delete presets[presetId];
+          savePresets(presets);
+          if (typeof broadcastState === "function") broadcastState();
+          return sendJSON(res, 200, { ok: true, id: presetId, state: buildUnifiedState() });
+        }
       }
 
       const offsetMatch = pathname.match(/^\/api\/outputs\/([^/]+)\/offset$/);
@@ -367,6 +663,7 @@ export function createHttpServer({
           ok: r.ok,
           id: offsetMatch[1],
           offset_ms,
+          error: r.ok ? undefined : "Could not update offset (HTTP " + r.status + ")",
           state: buildUnifiedState(),
         });
       }
@@ -377,6 +674,7 @@ export function createHttpServer({
       }
       const outputMatch = pathname.match(/^\/api\/outputs\/([^/]+)$/);
       if (method === "PUT" && outputMatch) {
+        const outputId = decodeURIComponent(outputMatch[1]);
         const body = await readBody(req);
         const allowed = {};
         if (typeof body.selected === "boolean") allowed.selected = body.selected;
@@ -386,13 +684,71 @@ export function createHttpServer({
         if (typeof body.offset_ms === "number") {
           allowed.offset_ms = Math.max(-2000, Math.min(2000, Math.round(body.offset_ms)));
         }
-        const r = await owntone.owntoneFetch("/api/outputs/" + encodeURIComponent(outputMatch[1]), {
+        if (typeof body.pin === "string") {
+          const pin = body.pin.trim();
+          if (!pin) {
+            return sendJSON(res, 400, { ok: false, code: "pin_empty", error: "Enter the pairing PIN shown on the speaker." });
+          }
+          allowed.pin = pin;
+        }
+        if (Object.keys(allowed).length === 0) {
+          return sendJSON(res, 400, { ok: false, error: "Provide selected, volume, offset_ms, or pin" });
+        }
+
+        const action = allowed.pin ? "pin" : allowed.selected === true ? "select" : "update";
+        const r = await owntone.owntoneFetch("/api/outputs/" + encodeURIComponent(outputId), {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(allowed),
         });
+
+        // If PIN pairing succeeded and caller also asked to select the speaker, enable it now.
+        if (r.ok && allowed.pin && body.select === true) {
+          const sel = await owntone.owntoneFetch("/api/outputs/" + encodeURIComponent(outputId), {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ selected: true }),
+          });
+          await owntone.refreshOwnTone(false);
+          const updatedOutput = state.owntone.outputs.find((o) => String(o.id) === String(outputId)) || null;
+          if (!sel.ok) {
+            const diag = diagnoseOutputFailure({
+              output: updatedOutput,
+              logTail: readRecentLogTail(OWNTONE_LOG_PATH),
+              action: "select",
+              status: sel.status,
+            });
+            return sendJSON(res, sel.status, {
+              ok: false,
+              paired: true,
+              code: diag.code,
+              error: diag.error,
+              output: updatedOutput,
+              state: buildUnifiedState(),
+            });
+          }
+          return sendJSON(res, 200, { ok: true, paired: true, state: buildUnifiedState() });
+        }
+
         await owntone.refreshOwnTone(false);
-        return sendJSON(res, r.ok ? 200 : r.status, { ok: r.ok, state: buildUnifiedState() });
+        if (!r.ok) {
+          const updatedOutput = state.owntone.outputs.find((o) => String(o.id) === String(outputId)) || null;
+          const diag = diagnoseOutputFailure({
+            output: updatedOutput,
+            logTail: readRecentLogTail(OWNTONE_LOG_PATH),
+            action,
+            status: r.status,
+          });
+          log("[Output] Failed", action, updatedOutput?.name || outputId, "status=" + r.status, "code=" + diag.code);
+          return sendJSON(res, r.status, {
+            ok: false,
+            code: diag.code,
+            error: diag.error,
+            output: updatedOutput,
+            state: buildUnifiedState(),
+          });
+        }
+        return sendJSON(res, 200, { ok: true, state: buildUnifiedState() });
       }
 
       if (method === "GET" && pathname === "/api/player") {
