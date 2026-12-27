@@ -993,6 +993,78 @@ echo
 echo "Optional: tune speaker offsets with the click-sync tools:"
 echo "  python3 ${REPO_ROOT}/calibration/generate-click-sync.py"
 echo "  python3 ${REPO_ROOT}/calibration/measure-sync.py <recording> --trace"
+
+# Record the files this install owns, so "syncroom uninstall" can remove only
+# those and leave anything else under the prefix alone. Entries from an earlier
+# manifest are kept, so files dropped by a later version are still removed.
+write_install_manifest() {
+  local manifest="${PREFIX}/.syncroom-manifest"
+  local tmp="${manifest}.new.$$"
+  local rel f
+  {
+    echo "# SyncRoom install manifest v1"
+    echo "# Written by install.sh. Each line is: program|data <tab> path relative to the prefix."
+    echo "# program files are removed by uninstall; data is kept unless uninstall --purge."
+    if [[ -f "${manifest}" ]]; then
+      grep -v '^#' "${manifest}" || true
+    fi
+    for rel in \
+      owntone/sbin/owntone \
+      owntone/lib/libinotify.0.dylib \
+      owntone/lib/libinotify.dylib \
+      owntone/lib/libinotify.a \
+      owntone/lib/libinotify.la \
+      owntone/lib/pkgconfig/libinotify.pc \
+      owntone/include/sys/inotify.h \
+      owntone/lib/owntone/owntone-sqlext.so \
+      owntone/lib/owntone/owntone-sqlext.la \
+      owntone/etc/owntone.conf.dist \
+      owntone/etc/systemd/system/owntone.service \
+      owntone/etc/systemd/system/owntone@.service \
+      owntone/bin/blackhole-capture \
+      owntone/bin/blackhole-rate \
+      owntone/bin/coreaudio-id \
+      owntone/bin/blackhole-to-pipe.py \
+      owntone/bin/blackhole-to-pipe.sh \
+      owntone/bin/karaoke_dsp.py \
+      owntone/bin/karaoke_pipe_io.py \
+      owntone/bin/karaoke_worker.py \
+      owntone/bin/run-owntone.sh \
+      owntone/bin/start-pulseaudio.sh \
+      owntone/media/spotify.pipe \
+      soloist/bin/soloist \
+      soloist/bin/start-soloist.sh \
+      soloist/bin/update-soloist.sh \
+      soloist/CHANGELOG.md
+    do
+      if [[ -f "${PREFIX}/${rel}" || -L "${PREFIX}/${rel}" || -p "${PREFIX}/${rel}" ]]; then
+        printf 'program\t%s\n' "${rel}"
+      fi
+    done
+    for rel in owntone/share/doc/owntone owntone/share/man owntone/share/owntone; do
+      [[ -d "${PREFIX}/${rel}" ]] || continue
+      while IFS= read -r -d '' f; do
+        printf 'program\t%s\n' "${f#${PREFIX}/}"
+      done < <(find "${PREFIX}/${rel}" \( -type f -o -type l \) -print0)
+    done
+    while IFS= read -r -d '' f; do
+      rel="${f#${REPO_ROOT}/ui/}"
+      if [[ -f "${UI_PREFIX}/${rel}" || -L "${UI_PREFIX}/${rel}" ]]; then
+        printf 'program\t%s\n' "ui/${rel}"
+      fi
+    done < <(find "${REPO_ROOT}/ui" -type f -print0)
+    if [[ -f "${OWNTONE_CONF}" ]]; then
+      printf 'data\t%s\n' "owntone/etc/owntone.conf"
+    fi
+    if [[ -f "${CONFIG_PATH}" ]]; then
+      printf 'data\t%s\n' "syncroom-config.json"
+    fi
+  } | awk -F '\t' 'NR <= 3 { print; next } NF == 2 && !seen[$2]++' > "${tmp}"
+  mv -f "${tmp}" "${manifest}"
+  info "  recorded installed files in ${manifest}"
+}
+write_install_manifest
+
 echo
 echo "Unload later with:  ${REPO_ROOT}/uninstall.sh"
 echo

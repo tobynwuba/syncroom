@@ -24,6 +24,11 @@ the PulseAudio latency servo patch after the flush fix, and it only changes the
 BlackHole sample rate when it is not already 44.1 kHz.
 
 `syncroom uninstall` asks for confirmation before stopping services, removes only the
-files SyncRoom installed (`owntone`, `soloist`, `ui`, `.build`, and with `--purge`
-also `syncroom-config.json`), and refuses `/`, the home directory and directories
-that do not look like a SyncRoom install.
+files SyncRoom installed, and refuses `/`, the home directory and directories
+that do not look like a SyncRoom install. Setup records the files it installs in
+`.syncroom-manifest` under the prefix, and uninstall removes only those files. Config,
+the OwnTone database and Soloist pairing are kept unless you pass `--purge`. For an
+install made before the manifest existed, uninstall removes a conservative list of
+known program files. Other files under the prefix, such as source trees, media,
+notes, patches, backups and logs, are left alone, and folders are removed only once
+they are empty.
