@@ -21,6 +21,7 @@ HELPERS_DIR=""
 SKIP_BREW=0
 KEEP_CONFIG=0
 NO_START=0
+DEFER_CONFIG=0
 NONINTERACTIVE=0
 AGENTS_DIR="${HOME}/Library/LaunchAgents"
 TOTAL_STEPS=9
@@ -66,6 +67,9 @@ Options:
                          skip Soloist API key and pairing if Soloist is installed
   --no-start             Write LaunchAgents but do not load or restart them
   --non-interactive      Never prompt; skip the Microphone permission step
+  --defer-config         Do not write syncroom-config.json while OwnTone is not
+                         reachable (used by "syncroom setup", which discovers
+                         speakers after it starts the services)
   --agents-dir <dir>     Where to write LaunchAgent plists
                          (default: ~/Library/LaunchAgents)
   -h, --help             Show this help
@@ -200,6 +204,10 @@ while [[ $# -gt 0 ]]; do
       NONINTERACTIVE=1
       shift
       ;;
+    --defer-config)
+      DEFER_CONFIG=1
+      shift
+      ;;
     --agents-dir)
       [[ $# -ge 2 ]] || die "--agents-dir requires a directory"
       AGENTS_DIR="$2"
@@ -238,6 +246,7 @@ UI_PREFIX="${PREFIX}/ui"
 CONFIG_PATH="${PREFIX}/syncroom-config.json"
 BUILD_DIR="${PREFIX}/.build"
 PATCH_FILE="${REPO_ROOT}/patches/owntone-pulse-null-stream-flush.patch"
+SERVO_PATCH_FILE="${REPO_ROOT}/patches/owntone-pulse-latency-servo.patch"
 OWNTONE_VERSION="29.4"
 OWNTONE_TARBALL_URL="https://github.com/owntone/owntone-server/releases/download/${OWNTONE_VERSION}/owntone-${OWNTONE_VERSION}.tar.xz"
 LIBINOTIFY_REPO="https://github.com/libinotify-kqueue/libinotify-kqueue.git"
@@ -357,17 +366,66 @@ step 3 "Building OwnTone ${OWNTONE_VERSION} (with SyncRoom pulse patch)"
 
 if [[ -n "$OWNTONE_BIN" ]]; then
   [[ -x "$OWNTONE_BIN" ]] || die "--owntone-bin not executable: $OWNTONE_BIN"
-  mkdir -p "${OWNTONE_PREFIX}/sbin"
-  if [[ -f "${OWNTONE_PREFIX}/sbin/owntone" ]] && cmp -s "$OWNTONE_BIN" "${OWNTONE_PREFIX}/sbin/owntone"; then
+  mkdir -p "${OWNTONE_PREFIX}/sbin" "${OWNTONE_PREFIX}/lib"
+
+  # A Homebrew-built OwnTone loads libinotify-kqueue from an absolute path
+  # inside the Homebrew keg. Copy that library next to OwnTone and point the
+  # copy at @loader_path/../lib, so it keeps working after brew upgrade or
+  # removal of the keg. Changing the library path with install_name_tool keeps
+  # the linker-signed signature (identifier owntone) valid.
+  INOTIFY_DEP="$(otool -L "$OWNTONE_BIN" | awk '/libinotify[^ ]*\.dylib/ { print $1; exit }')"
+  INOTIFY_SRC=""
+  if [[ -n "$INOTIFY_DEP" ]]; then
+    OWNTONE_BIN_DIR="$(cd "$(dirname "$OWNTONE_BIN")" && pwd)"
+    case "$INOTIFY_DEP" in
+      /*) [[ -f "$INOTIFY_DEP" ]] && INOTIFY_SRC="$INOTIFY_DEP" ;;
+      @loader_path/*) [[ -f "${OWNTONE_BIN_DIR}/${INOTIFY_DEP#@loader_path/}" ]] && INOTIFY_SRC="${OWNTONE_BIN_DIR}/${INOTIFY_DEP#@loader_path/}" ;;
+    esac
+    if [[ -z "$INOTIFY_SRC" ]]; then
+      for cand in \
+        "${OWNTONE_BIN_DIR}/../libexec/inotify/lib/libinotify.0.dylib" \
+        "${OWNTONE_BIN_DIR}/../lib/libinotify.0.dylib"; do
+        if [[ -f "$cand" ]]; then INOTIFY_SRC="$cand"; break; fi
+      done
+    fi
+    [[ -n "$INOTIFY_SRC" ]] || die "OwnTone needs libinotify, but it was not found next to $OWNTONE_BIN (looked for $INOTIFY_DEP)"
+  fi
+
+  # install_name_tool rewrites the ad-hoc signature and sets its identifier to
+  # the file name, so stage the copy under the name "owntone" in a hidden dir.
+  OWNTONE_STAGE="${OWNTONE_PREFIX}/sbin/.owntone-stage.$$"
+  mkdir -p "$OWNTONE_STAGE"
+  OWNTONE_TMP="${OWNTONE_STAGE}/owntone"
+  cp -p "$OWNTONE_BIN" "$OWNTONE_TMP"
+  chmod 755 "$OWNTONE_TMP"
+  if [[ -n "$INOTIFY_DEP" && "$INOTIFY_DEP" != "@loader_path/../lib/libinotify.0.dylib" ]]; then
+    install_name_tool -change "$INOTIFY_DEP" "@loader_path/../lib/libinotify.0.dylib" "$OWNTONE_TMP" \
+      || die "could not update the libinotify path in the OwnTone copy"
+  fi
+  if [[ -n "$INOTIFY_SRC" ]]; then
+    if [[ -f "${OWNTONE_PREFIX}/lib/libinotify.0.dylib" ]] && cmp -s "$INOTIFY_SRC" "${OWNTONE_PREFIX}/lib/libinotify.0.dylib"; then
+      :
+    else
+      cp -p "$INOTIFY_SRC" "${OWNTONE_PREFIX}/lib/.libinotify.new.$$"
+      chmod 644 "${OWNTONE_PREFIX}/lib/.libinotify.new.$$"
+      mv -f "${OWNTONE_PREFIX}/lib/.libinotify.new.$$" "${OWNTONE_PREFIX}/lib/libinotify.0.dylib"
+      info "  installed libinotify from $INOTIFY_SRC"
+    fi
+  fi
+  if [[ -f "${OWNTONE_PREFIX}/sbin/owntone" ]] && cmp -s "$OWNTONE_TMP" "${OWNTONE_PREFIX}/sbin/owntone"; then
+    rm -rf "$OWNTONE_STAGE"
     info "  OwnTone already up to date: ${OWNTONE_PREFIX}/sbin/owntone"
   else
     # Copy to a new file and rename it into place, so a running OwnTone keeps
     # its old inode and the linker-signed code signature (identifier owntone)
     # is preserved. Do not re-sign with codesign.
-    cp -p "$OWNTONE_BIN" "${OWNTONE_PREFIX}/sbin/.owntone.new.$$"
-    chmod 755 "${OWNTONE_PREFIX}/sbin/.owntone.new.$$"
-    mv -f "${OWNTONE_PREFIX}/sbin/.owntone.new.$$" "${OWNTONE_PREFIX}/sbin/owntone"
+    mv -f "$OWNTONE_TMP" "${OWNTONE_PREFIX}/sbin/owntone"
+    rm -rf "$OWNTONE_STAGE"
     info "  installed prebuilt OwnTone from $OWNTONE_BIN"
+  fi
+  if [[ -n "$INOTIFY_DEP" ]]; then
+    codesign -v "${OWNTONE_PREFIX}/sbin/owntone" 2>/dev/null \
+      || die "OwnTone signature is not valid after install: ${OWNTONE_PREFIX}/sbin/owntone"
   fi
 elif [[ "${SKIP_OWNTONE_BUILD}" -eq 1 ]]; then
   [[ -x "${OWNTONE_PREFIX}/sbin/owntone" ]] \
@@ -421,18 +479,27 @@ else
   SRC="${BUILD_DIR}/owntone-${OWNTONE_VERSION}"
   [[ -d "${SRC}" ]] || die "unexpected tarball layout (missing ${SRC})"
 
-  info "  applying ${PATCH_FILE}"
-  (
-    cd "${SRC}/src/outputs"
-    # Idempotent: reverse-check, then apply if needed.
-    if patch -p0 -N --dry-run <"${PATCH_FILE}" >/dev/null 2>&1; then
-      patch -p0 <"${PATCH_FILE}"
-    elif patch -p0 -R --dry-run <"${PATCH_FILE}" >/dev/null 2>&1; then
-      info "  patch already applied"
-    else
-      die "could not apply OwnTone pulse patch"
-    fi
-  )
+  [[ -f "${SERVO_PATCH_FILE}" ]] || die "missing patch: ${SERVO_PATCH_FILE}"
+
+  # The flush fix first, then the latency servo, which is diffed against the
+  # flush-fixed source. Each step is idempotent.
+  apply_pulse_patch() {
+    local patch_file="$1"
+    local label="$2"
+    info "  applying ${patch_file}"
+    (
+      cd "${SRC}/src/outputs"
+      if patch -p0 -N --dry-run <"${patch_file}" >/dev/null 2>&1; then
+        patch -p0 -s <"${patch_file}"
+      elif patch -p0 -R --dry-run <"${patch_file}" >/dev/null 2>&1; then
+        info "  ${label} already applied"
+      else
+        die "could not apply OwnTone ${label}"
+      fi
+    )
+  }
+  apply_pulse_patch "${PATCH_FILE}" "pulse flush patch"
+  apply_pulse_patch "${SERVO_PATCH_FILE}" "pulse latency servo patch"
 
   info "  configuring OwnTone --enable-chromecast --with-pulseaudio"
   (
@@ -529,11 +596,18 @@ chmod 755 "${SOLOIST_PREFIX}/bin/start-soloist.sh"
 info "  installed ${SOLOIST_PREFIX}/bin/start-soloist.sh"
 
 # Pin BlackHole to Spotify's native 44.1 kHz if the device is present.
+# Read the current rate first and only change it when it differs, so re-running
+# setup or an upgrade does not touch a device that is already at 44.1 kHz.
 if [[ -x "${OWNTONE_PREFIX}/bin/blackhole-rate" ]]; then
-  if "${OWNTONE_PREFIX}/bin/blackhole-rate" 44100 >/dev/null 2>&1; then
-    info "  BlackHole sample rate set to 44100 Hz"
+  BLACKHOLE_RATE="$("${OWNTONE_PREFIX}/bin/blackhole-rate" 2>/dev/null | head -1 | tr -d '[:space:]' || true)"
+  if [[ "${BLACKHOLE_RATE}" == "44100.0" || "${BLACKHOLE_RATE}" == "44100" ]]; then
+    info "  BlackHole sample rate already 44100 Hz, left unchanged"
+  elif [[ -z "${BLACKHOLE_RATE}" ]]; then
+    info "  BlackHole device not found yet (it may need a reboot after cask install)"
+  elif "${OWNTONE_PREFIX}/bin/blackhole-rate" 44100 >/dev/null 2>&1; then
+    info "  BlackHole sample rate changed from ${BLACKHOLE_RATE} to 44100 Hz"
   else
-    info "  could not set BlackHole rate yet (device may need a reboot after cask install)"
+    info "  could not set BlackHole rate (currently ${BLACKHOLE_RATE})"
   fi
 fi
 
@@ -798,7 +872,13 @@ step 9 "Waiting for OwnTone and writing syncroom-config.json"
 
 info "  waiting for http://127.0.0.1:3689/api/outputs ..."
 OWNTONE_READY=0
-for _ in $(seq 1 60); do
+OWNTONE_WAIT_SECS=60
+# With --defer-config and --no-start, OwnTone was not started by this run, so
+# do not wait a full minute for it.
+if [[ "$DEFER_CONFIG" -eq 1 && "$NO_START" -eq 1 ]]; then
+  OWNTONE_WAIT_SECS=3
+fi
+for _ in $(seq 1 "$OWNTONE_WAIT_SECS"); do
   if curl -fsS --max-time 2 "http://127.0.0.1:3689/api/outputs" >/dev/null 2>&1; then
     OWNTONE_READY=1
     break
@@ -809,7 +889,11 @@ done
 if [[ "${OWNTONE_READY}" -ne 1 ]]; then
   info "  OwnTone API did not become ready in time."
   info "  Check: ${OWNTONE_PREFIX}/var/log/owntone.launchd.log"
-  info "  You can re-run discovery later; writing a minimal config for now."
+  if [[ "$DEFER_CONFIG" -eq 1 && ! -f "${CONFIG_PATH}" ]]; then
+    info "  not writing ${CONFIG_PATH} yet; speakers are discovered when the services start."
+  else
+    info "  You can re-run discovery later; writing a minimal config for now."
+  fi
 fi
 
 WRITE_CONFIG=1
@@ -823,6 +907,10 @@ if [[ -f "${CONFIG_PATH}" ]]; then
     WRITE_CONFIG=0
     info "  keeping existing ${CONFIG_PATH}"
   fi
+fi
+
+if [[ "$DEFER_CONFIG" -eq 1 && "${OWNTONE_READY}" -ne 1 && ! -f "${CONFIG_PATH}" ]]; then
+  WRITE_CONFIG=0
 fi
 
 if [[ "${WRITE_CONFIG}" -eq 1 ]]; then
@@ -846,10 +934,10 @@ try {
 } catch (err) {
   data = { outputs: [] };
 }
-const wanted = new Set(["AirPlay", "Chromecast", "Pulseaudio"]);
+const wanted = new Set(["AirPlay", "AirPlay 2", "Chromecast", "Pulseaudio"]);
 const outputs = (data.outputs || []).filter((o) => wanted.has(o.type));
 const names = outputs.map((o) => o.name);
-const airplay = outputs.find((o) => o.type === "AirPlay");
+const airplay = outputs.find((o) => o.type === "AirPlay" || o.type === "AirPlay 2");
 const config = {
   port: 8080,
   host: "0.0.0.0",

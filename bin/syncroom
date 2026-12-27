@@ -65,6 +65,8 @@ uninstall options:
   --prefix <dir>     Install root (default: $HOME/audio)
   --purge            Also delete config, OwnTone config, the database and
                      Soloist pairing data (default: keep them)
+                     Only files SyncRoom installed are removed; other files
+                     under the prefix are left alone.
   --yes              Do not ask for confirmation
 
 Re-running "syncroom setup" after "brew upgrade syncroom" updates OwnTone, the
@@ -97,7 +99,135 @@ find_owntone_bin() {
   echo ""
 }
 
+# Normalise PREFIX the same way install.sh does, and refuse paths that are too
+# broad to be a SyncRoom install root.
+normalise_prefix() {
+  if [[ "${PREFIX:0:1}" == "~" ]]; then
+    if [[ "${#PREFIX}" -eq 1 ]]; then
+      PREFIX="${HOME}"
+    elif [[ "${PREFIX:1:1}" == "/" ]]; then
+      PREFIX="${HOME}/${PREFIX:2}"
+    fi
+  fi
+  [[ "${PREFIX}" == /* ]] || PREFIX="${PWD%/}/${PREFIX}"
+  while [[ "${PREFIX}" != "/" && "${PREFIX}" == */ ]]; do PREFIX="${PREFIX%/}"; done
+  PREFIX="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "${PREFIX}" 2>/dev/null || echo "${PREFIX}")"
+}
+
+check_safe_prefix() {
+  normalise_prefix
+  local home_real
+  home_real="$(cd "${HOME}" 2>/dev/null && pwd -P || echo "${HOME}")"
+  case "${PREFIX}" in
+    /|/Users|/private|/tmp|/private/tmp|/var|/opt|/opt/homebrew|/usr|/usr/local|/Applications|/Library|/System)
+      die "refusing to use ${PREFIX} as the SyncRoom prefix" ;;
+  esac
+  if [[ "${PREFIX}" == "${HOME}" || "${PREFIX}" == "${home_real}" ]]; then
+    die "refusing to use the home directory as the SyncRoom prefix"
+  fi
+  if [[ "${home_real}/" == "${PREFIX}/"* ]]; then
+    die "refusing to use ${PREFIX}, which contains the home directory"
+  fi
+  if [[ -d "${PREFIX}" ]] && [[ -n "$(ls -A "${PREFIX}" 2>/dev/null)" ]]; then
+    if [[ ! -e "${PREFIX}/owntone" && ! -e "${PREFIX}/ui" && ! -e "${PREFIX}/soloist" && ! -e "${PREFIX}/syncroom-config.json" ]]; then
+      die "${PREFIX} does not look like a SyncRoom install (no owntone, ui, soloist or syncroom-config.json)"
+    fi
+  fi
+}
+
+# True when the config is missing, unreadable, or lists no speakers in any preset.
+config_needs_discovery() {
+  local cfg="${PREFIX}/syncroom-config.json"
+  [[ -f "${cfg}" ]] || return 0
+  local node_bin="node"
+  command -v node >/dev/null 2>&1 || node_bin="$(brew --prefix 2>/dev/null)/bin/node"
+  "${node_bin}" -e '
+    const fs = require("fs");
+    let c;
+    try { c = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch { process.exit(0); }
+    const presets = c && typeof c.presets === "object" && c.presets ? Object.values(c.presets) : [];
+    const n = presets.reduce((acc, p) => acc + ((p && Array.isArray(p.outputs)) ? p.outputs.length : 0), 0);
+    process.exit(n > 0 ? 1 : 0);
+  ' "${cfg}"
+}
+
+# Write syncroom-config.json from OwnTone's output list, but only when the
+# config is missing or has no speakers, and only once OwnTone answers with at
+# least one speaker. Otherwise leave it for the next start.
+discover_speakers_if_needed() {
+  local cfg="${PREFIX}/syncroom-config.json"
+  if ! config_needs_discovery; then
+    return 0
+  fi
+  local url="http://127.0.0.1:3689/api/outputs"
+  local json="" i
+  for i in $(seq 1 60); do
+    if json="$(curl -fsS --max-time 2 "${url}" 2>/dev/null)"; then
+      break
+    fi
+    json=""
+    sleep 1
+  done
+  if [[ -z "${json}" ]]; then
+    info "OwnTone is not reachable yet; speakers will be discovered on the next syncroom start."
+    return 0
+  fi
+  local node_bin="node"
+  command -v node >/dev/null 2>&1 || node_bin="$(brew --prefix 2>/dev/null)/bin/node"
+  CONFIG_PATH="${cfg}" OWNTONE_PREFIX="${PREFIX}/owntone" USER_NAME="${USER}" OUTPUTS_JSON="${json}" "${node_bin}" <<'NODE'
+const fs = require("fs");
+const path = process.env.CONFIG_PATH;
+let data;
+try { data = JSON.parse(process.env.OUTPUTS_JSON || "{}"); } catch { data = {}; }
+const wanted = new Set(["AirPlay", "AirPlay 2", "Chromecast", "Pulseaudio"]);
+const outputs = (data.outputs || []).filter((o) => wanted.has(o.type));
+if (outputs.length === 0) {
+  console.log("  OwnTone reports no speakers yet; speakers will be discovered on the next syncroom start.");
+  process.exit(0);
+}
+let config = null;
+if (fs.existsSync(path)) {
+  try { config = JSON.parse(fs.readFileSync(path, "utf8")); } catch { config = null; }
+}
+const names = outputs.map((o) => o.name);
+const airplay = outputs.find((o) => o.type === "AirPlay" || o.type === "AirPlay 2");
+if (config && typeof config === "object") {
+  // Keep other settings; only fill in the empty presets.
+  const presets = config.presets && typeof config.presets === "object" ? config.presets : {};
+  const keys = Object.keys(presets);
+  if (keys.length === 0) {
+    config.presets = { "whole-home": { label: "Whole Home", outputs: names } };
+  } else {
+    for (const k of keys) presets[k].outputs = names.slice();
+    config.presets = presets;
+  }
+  if (!config.airplay_probe_label || config.airplay_probe_label === "AirPlay receiver") {
+    if (airplay) config.airplay_probe_label = airplay.name;
+  }
+} else {
+  config = {
+    port: 8080,
+    host: "0.0.0.0",
+    owntone_url: "http://127.0.0.1:3689",
+    soloist_ws_url: "ws://127.0.0.1:8081",
+    airplay_probe_host: "",
+    airplay_probe_port: 7000,
+    airplay_probe_label: airplay ? airplay.name : "AirPlay receiver",
+    owntone_launchd_label: "com." + process.env.USER_NAME + ".owntone",
+    connect_device_name: "SyncRoom",
+    auto_pause_idle_sec: 20,
+    owntone_log_path: process.env.OWNTONE_PREFIX.replace(/\/+$/, "") + "/var/log/owntone.log",
+    presets: { "whole-home": { label: "Whole Home", outputs: names } },
+  };
+}
+fs.writeFileSync(path, JSON.stringify(config, null, 2) + "\n");
+console.log("  discovered " + names.length + " output(s): " + names.join(", "));
+console.log("  wrote " + path);
+NODE
+}
+
 cmd_setup() {
+
   local skip_soloist=0 skip_blackhole=0 no_start=0 restart=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -156,6 +286,7 @@ cmd_setup() {
     --skip-brew
     --keep-config
     --no-start
+    --defer-config
   )
   [[ -n "${HELPERS_DIR}" ]] && args+=(--helpers-dir "${HELPERS_DIR}")
   [[ "${skip_soloist}" -eq 1 ]] && args+=(--skip-soloist)
@@ -192,6 +323,8 @@ cmd_setup() {
     fi
   done
   rm -rf "${plist_before_dir}"
+
+  discover_speakers_if_needed
 }
 
 cmd_start() {
@@ -206,6 +339,7 @@ cmd_start() {
       launchctl bootstrap "$(domain)" "${plist}" && info "  loaded ${label}"
     fi
   done
+  discover_speakers_if_needed
 }
 
 cmd_stop() {
@@ -255,6 +389,23 @@ cmd_uninstall() {
     esac
   done
 
+  check_safe_prefix
+
+  # Ask before stopping anything, so declining leaves playback running.
+  if [[ "${assume_yes}" -eq 0 ]]; then
+    if [[ ! -t 0 ]]; then
+      info "Not uninstalling (non-interactive; pass --yes). Nothing was stopped or deleted."
+      return 0
+    fi
+    local reply=""
+    if [[ "${purge}" -eq 1 ]]; then
+      read -r -p "Stop SyncRoom and delete its installed files, config, database and Soloist pairing under ${PREFIX}? [y/N] " reply || true
+    else
+      read -r -p "Stop SyncRoom and delete its installed files under ${PREFIX}? Config, database and Soloist pairing are kept. [y/N] " reply || true
+    fi
+    [[ "${reply}" == "y" || "${reply}" == "Y" || "${reply}" == "yes" ]] || { info "Cancelled. Nothing was stopped or deleted."; return 0; }
+  fi
+
   cmd_stop
   local name label plist
   for name in "${AGENT_NAMES[@]}"; do
@@ -266,25 +417,15 @@ cmd_uninstall() {
     fi
   done
 
+  # Remove only paths SyncRoom installs. Other files and folders under the
+  # prefix, such as source checkouts or the optional karaoke environment, stay.
   if [[ -d "${PREFIX}" ]]; then
-    if [[ "${assume_yes}" -eq 0 ]]; then
-      if [[ ! -t 0 ]]; then
-        info "Not deleting ${PREFIX} (non-interactive; pass --yes)."
-        return 0
-      fi
-      local reply=""
-      read -r -p "Delete installed files under ${PREFIX}? [y/N] " reply || true
-      [[ "${reply}" == "y" || "${reply}" == "Y" || "${reply}" == "yes" ]] || { info "Keeping ${PREFIX}"; return 0; }
-    fi
     if [[ "${purge}" -eq 1 ]]; then
-      rm -rf "${PREFIX}"
-      info "  removed ${PREFIX}"
+      rm -rf "${PREFIX}/owntone" "${PREFIX}/soloist" "${PREFIX}/ui" "${PREFIX}/.build" "${PREFIX}/syncroom-config.json"
+      info "  removed SyncRoom files under ${PREFIX}, including config, database and Soloist pairing"
     else
-      # Keep user config and state: UI config, OwnTone config and database,
-      # Soloist API key and pairing.
       local keep
       keep="$(mktemp -d "${TMPDIR:-/tmp}/syncroom-keep.XXXXXX")"
-      [[ -f "${PREFIX}/syncroom-config.json" ]] && cp -p "${PREFIX}/syncroom-config.json" "${keep}/"
       if [[ -f "${PREFIX}/owntone/etc/owntone.conf" ]]; then
         mkdir -p "${keep}/owntone/etc"
         cp -p "${PREFIX}/owntone/etc/owntone.conf" "${keep}/owntone/etc/"
@@ -297,11 +438,10 @@ cmd_uninstall() {
         mkdir -p "${keep}/soloist"
         cp -Rp "${PREFIX}/soloist/data" "${keep}/soloist/"
       fi
-      rm -rf "${PREFIX}"
-      mkdir -p "${PREFIX}"
+      rm -rf "${PREFIX}/owntone" "${PREFIX}/soloist" "${PREFIX}/ui" "${PREFIX}/.build"
       cp -Rp "${keep}/." "${PREFIX}/"
       rm -rf "${keep}"
-      info "  removed installed files under ${PREFIX}; kept config, database and Soloist pairing"
+      info "  removed SyncRoom program files under ${PREFIX}; kept config, database and Soloist pairing"
       info "  remove those too with: syncroom uninstall --purge --yes"
     fi
   fi
