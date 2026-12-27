@@ -2,6 +2,7 @@
 
 The tap files are prepared locally and are not in a GitHub repository yet.
 
+    brew trust tobynwuba/tap
     brew install tobynwuba/tap/syncroom
     syncroom setup
 
@@ -32,3 +33,14 @@ install made before the manifest existed, uninstall removes a conservative list 
 known program files. Other files under the prefix, such as source trees, media,
 notes, patches, backups and logs, are left alone, and folders are removed only once
 they are empty.
+
+Homebrew refuses to load formulae from a tap it does not trust. If `brew install`
+stops with an untrusted tap error, run `brew trust tobynwuba/tap` once, then install
+again.
+
+Setup checks that macOS has loaded the BlackHole 2ch device. If the driver is
+installed but the device is missing, setup offers to restart the macOS audio
+service (`sudo killall coreaudiod`, which needs an admin password). If the device
+is still missing, restart the Mac and run `syncroom setup` again. Setup then
+starts `blackhole-capture` through launchd to ask for Microphone access, and
+waits until capture starts or fails. If capture fails, setup shows its error.

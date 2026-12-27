@@ -56,6 +56,16 @@ I built this for my own flat: KEF LSX II speakers over AirPlay 2, a Google Home 
 
 ## Quickstart
 
+With Homebrew, trust the tap once before installing:
+
+~~~
+brew trust tobynwuba/tap
+brew install tobynwuba/tap/syncroom
+syncroom setup
+~~~
+
+From a checkout:
+
 ~~~
 git clone https://github.com/tobynwuba/syncroom.git
 cd syncroom
@@ -66,7 +76,7 @@ cd syncroom
 
 Two interactive prompts:
 
-1. **Microphone permission** — macOS asks once so `blackhole-capture` can read the BlackHole loopback. Click Allow.
+1. **Microphone permission**: setup starts `blackhole-capture` through launchd, the way it runs normally, so macOS asks once for Microphone access for `blackhole-capture` itself. Click Allow. Setup waits until capture starts, and shows the error if it does not.
 2. **Soloist API key + Spotify Connect** — the installer opens Spotify's developer dashboard, runs `soloist setup-api-key`, then `soloist --pair` so you can tap **SyncRoom** in the Spotify app.
 
 When it finishes, open `http://localhost:8080` (or `http://<mac-lan-ip>:8080` from your phone) and optionally add it to the home screen as a PWA. Uninstall with `./uninstall.sh`. It asks before stopping anything and removes only the files SyncRoom installed, keeping config, the OwnTone database and Soloist pairing unless you pass `--purge`. Other files under the install folder, such as source trees, media, notes, patches, backups and logs, are left alone.
