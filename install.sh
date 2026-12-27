@@ -1066,5 +1066,6 @@ write_install_manifest() {
 write_install_manifest
 
 echo
-echo "Unload later with:  ${REPO_ROOT}/uninstall.sh"
+echo "Uninstall later with:  ${REPO_ROOT}/uninstall.sh"
+echo "  (removes only the files SyncRoom installed; add --purge to remove config too)"
 echo

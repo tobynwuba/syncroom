@@ -1,88 +1,108 @@
 #!/usr/bin/env bash
 # SyncRoom uninstaller for macOS.
 #
-# Unloads the six LaunchAgents, removes their plists, and optionally deletes
-# the install prefix. Does not uninstall Homebrew packages.
+# Uses the same safe uninstall as "syncroom uninstall": it asks for
+# confirmation before stopping anything, unloads the six LaunchAgents, removes
+# their plists, and removes only the files SyncRoom installed. The install
+# manifest (.syncroom-manifest) lists those files; installs made before the
+# manifest existed use a conservative list of known program files. Config, the
+# OwnTone database and Soloist pairing are kept unless --purge is given, and
+# other files under the prefix (source trees, media, notes, patches, backups,
+# logs) are left alone. Does not uninstall Homebrew packages.
 #
 # Usage:
 #   ./uninstall.sh
 #   ./uninstall.sh --prefix "$HOME/audio"
-#   ./uninstall.sh --yes --keep-config
+#   ./uninstall.sh --yes
+#   ./uninstall.sh --yes --purge
 #   ./uninstall.sh --help
 set -euo pipefail
 
-PREFIX="${HOME}/audio"
-ASSUME_YES=0
-KEEP_CONFIG=0
-
-AGENT_NAMES=(
-  pulseaudio
-  owntone
-  blackhole-bridge
-  soloist
-  soloist-updater
-  audio-ui
-)
+# Resolve symlinks so the script finds bin/syncroom next to the checkout or
+# in the Homebrew layout (uninstall.sh in libexec, syncroom in bin).
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "${SOURCE}" ]]; do
+  DIR="$(cd "$(dirname "${SOURCE}")" && pwd)"
+  SOURCE="$(readlink "${SOURCE}")"
+  [[ "${SOURCE}" != /* ]] && SOURCE="${DIR}/${SOURCE}"
+done
+SCRIPT_DIR="$(cd "$(dirname "${SOURCE}")" && pwd)"
 
 die() {
   echo "error: $*" >&2
   exit 1
 }
 
-info() {
-  echo "$*"
-}
-
 usage() {
-  cat <<'EOF'
+  cat <<'USAGE'
 SyncRoom uninstaller for macOS
 
 Usage:
   ./uninstall.sh [options]
 
 Options:
-  --prefix <dir>   Install root to remove (default: $HOME/audio)
-  --yes            Delete the prefix without an interactive prompt
-  --keep-config    Preserve syncroom-config.json and owntone/etc/owntone.conf
+  --prefix <dir>   Install root (default: $HOME/audio)
+  --yes            Do not ask for confirmation
+  --keep-config    Keep config, the OwnTone database and Soloist pairing.
+                   This is the default, so the option is accepted for
+                   compatibility and changes nothing.
+  --purge          Also remove config, the OwnTone config, the database and
+                   Soloist pairing data
   -h, --help       Show this help
 
-Always:
-  - launchctl bootout of the six SyncRoom LaunchAgents
+Before stopping anything, the uninstaller asks for confirmation. Without a
+terminal and without --yes, it stops and deletes nothing.
+
+It then:
+  - unloads the six SyncRoom LaunchAgents
   - removes ~/Library/LaunchAgents/com.$USER.<name>.plist
+  - removes only the files SyncRoom installed, listed in .syncroom-manifest
+    (or a conservative list of known program files for older installs)
+  - keeps config, the OwnTone database and Soloist pairing unless --purge
 
-Never:
-  - does not uninstall Homebrew formulae/casks automatically
-EOF
+It never deletes the whole install folder, so other files under the prefix
+stay, and folders are removed only once they are empty. It does not uninstall
+Homebrew formulae or casks.
+USAGE
 }
 
-ask_confirm() {
-  local prompt="$1"
-  local reply=""
-  if [[ "${ASSUME_YES}" -eq 1 ]]; then
-    return 0
+SYNCROOM=""
+for cand in "${SCRIPT_DIR}/bin/syncroom" "${SCRIPT_DIR}/../bin/syncroom"; do
+  if [[ -f "${cand}" ]]; then
+    SYNCROOM="${cand}"
+    break
   fi
-  if [[ ! -t 0 ]]; then
-    echo "${prompt} [non-interactive: assuming no]"
-    return 1
-  fi
-  read -r -p "${prompt} [y/N] " reply || true
-  [[ "${reply}" == "y" || "${reply}" == "Y" || "${reply}" == "yes" ]]
-}
+done
+[[ -n "${SYNCROOM}" ]] || die "cannot find bin/syncroom next to ${SCRIPT_DIR}"
 
+args=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --prefix)
       [[ $# -ge 2 ]] || die "--prefix requires a directory"
-      PREFIX="$2"
+      args+=(--prefix "$2")
       shift 2
       ;;
+    --prefix=*)
+      args+=(--prefix "${1#--prefix=}")
+      shift
+      ;;
     --yes|-y)
-      ASSUME_YES=1
+      args+=(--yes)
       shift
       ;;
     --keep-config)
-      KEEP_CONFIG=1
+      # Kept for compatibility. Config is kept by default now.
       shift
+      ;;
+    --purge)
+      args+=(--purge)
+      shift
+      ;;
+    --agents-dir)
+      [[ $# -ge 2 ]] || die "--agents-dir requires a directory"
+      args+=(--agents-dir "$2")
+      shift 2
       ;;
     -h|--help)
       usage
@@ -94,92 +114,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Expand a user-typed leading "~/..." without relying on shell tilde expansion.
-if [[ "${PREFIX:0:1}" == "~" ]]; then
-  if [[ "${#PREFIX}" -eq 1 ]]; then
-    PREFIX="${HOME}"
-  elif [[ "${PREFIX:1:1}" == "/" ]]; then
-    PREFIX="${HOME}/${PREFIX:2}"
-  fi
-fi
-if [[ "${PREFIX}" != /* ]]; then
-  PREFIX="${PWD%/}/${PREFIX}"
-fi
-PREFIX="$(
-  python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "${PREFIX}" 2>/dev/null \
-    || echo "${PREFIX}"
-)"
-
 [[ "$(uname -s)" == "Darwin" ]] || die "this uninstaller only supports macOS"
 
-DOMAIN="gui/$(id -u)"
-AGENTS_DIR="${HOME}/Library/LaunchAgents"
-
-info "SyncRoom uninstaller"
-info "  prefix: ${PREFIX}"
-info "  user:   ${USER}"
-echo
-
-info "Unloading LaunchAgents..."
-for name in "${AGENT_NAMES[@]}"; do
-  label="com.${USER}.${name}"
-  plist="${AGENTS_DIR}/${label}.plist"
-  if launchctl print "${DOMAIN}/${label}" >/dev/null 2>&1; then
-    launchctl bootout "${DOMAIN}/${label}" >/dev/null 2>&1 \
-      || launchctl bootout "${DOMAIN}" "${plist}" >/dev/null 2>&1 \
-      || true
-    info "  booted out ${label}"
-  else
-    info "  ${label} was not loaded"
-  fi
-  if [[ -f "${plist}" ]]; then
-    rm -f "${plist}"
-    info "  removed ${plist}"
-  fi
-done
-
-CONFIG_PATH="${PREFIX}/syncroom-config.json"
-OWNTONE_CONF="${PREFIX}/owntone/etc/owntone.conf"
-
-if [[ ! -d "${PREFIX}" ]]; then
-  info "Prefix ${PREFIX} does not exist; LaunchAgents cleaned up."
-else
-  echo
-  if ask_confirm "Delete install tree ${PREFIX}?"; then
-    if [[ "${KEEP_CONFIG}" -eq 1 ]]; then
-      KEEP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/syncroom-keep.XXXXXX")"
-      [[ -f "${CONFIG_PATH}" ]] && cp -p "${CONFIG_PATH}" "${KEEP_DIR}/syncroom-config.json"
-      [[ -f "${OWNTONE_CONF}" ]] && mkdir -p "${KEEP_DIR}/owntone/etc" \
-        && cp -p "${OWNTONE_CONF}" "${KEEP_DIR}/owntone/etc/owntone.conf"
-      rm -rf "${PREFIX}"
-      mkdir -p "${PREFIX}"
-      if [[ -f "${KEEP_DIR}/syncroom-config.json" ]]; then
-        mkdir -p "$(dirname "${CONFIG_PATH}")"
-        mv "${KEEP_DIR}/syncroom-config.json" "${CONFIG_PATH}"
-        info "  preserved ${CONFIG_PATH}"
-      fi
-      if [[ -f "${KEEP_DIR}/owntone/etc/owntone.conf" ]]; then
-        mkdir -p "$(dirname "${OWNTONE_CONF}")"
-        mv "${KEEP_DIR}/owntone/etc/owntone.conf" "${OWNTONE_CONF}"
-        info "  preserved ${OWNTONE_CONF}"
-      fi
-      rm -rf "${KEEP_DIR}"
-      info "  removed ${PREFIX} (config kept)"
-    else
-      rm -rf "${PREFIX}"
-      info "  removed ${PREFIX}"
-    fi
-  else
-    info "Keeping ${PREFIX}"
-    if [[ "${KEEP_CONFIG}" -eq 1 ]]; then
-      info "(--keep-config noted; prefix was not deleted)"
-    fi
-  fi
+if [[ ${#args[@]} -gt 0 ]]; then
+  exec bash "${SYNCROOM}" uninstall "${args[@]}"
 fi
-
-echo
-info "Homebrew packages were left installed. To remove them yourself:"
-info "  brew uninstall pulseaudio ffmpeg node autoconf automake libtool pkg-config gettext gperf bison flex libevent confuse libunistring libplist libsodium libgcrypt json-c sqlite libmxml protobuf-c libwebsockets curl gnutls openssl libantlr3c"
-info "  brew uninstall --cask blackhole-2ch"
-echo
-info "Done."
+exec bash "${SYNCROOM}" uninstall
