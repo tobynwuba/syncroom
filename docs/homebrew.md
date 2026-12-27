@@ -42,5 +42,7 @@ Setup checks that macOS has loaded the BlackHole 2ch device. If the driver is
 installed but the device is missing, setup offers to restart the macOS audio
 service (`sudo killall coreaudiod`, which needs an admin password). If the device
 is still missing, restart the Mac and run `syncroom setup` again. Setup then
-starts `blackhole-capture` through launchd to ask for Microphone access, and
-waits until capture starts or fails. If capture fails, setup shows its error.
+starts `blackhole-capture --microphone-status` through launchd to ask for Microphone
+access, and waits until the helper reports that access is granted or denied.
+Starting capture alone does not prove access, because denied access can still
+deliver silence. If the helper stops with an error, setup shows it.

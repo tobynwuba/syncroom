@@ -603,16 +603,47 @@ ensure_blackhole_device() {
   return 0
 }
 
-# Ask macOS for Microphone access by starting blackhole-capture through
-# launchd, the way the bridge runs it, so the permission prompt is for
-# blackhole-capture itself. Wait until capture starts (allowed), fails, or
-# the wait times out, and show the capture output if it did not start.
+# Temporary launchd job used by request_microphone_access. Kept in globals so
+# the interrupt trap can clean it up.
+MIC_CHECK_LABEL=""
+MIC_CHECK_PLIST=""
+MIC_CHECK_DOMAIN=""
+
+cleanup_mic_check() {
+  if [[ -n "${MIC_CHECK_LABEL}" ]]; then
+    launchctl bootout "${MIC_CHECK_DOMAIN}/${MIC_CHECK_LABEL}" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${MIC_CHECK_PLIST}" ]]; then
+    rm -f "${MIC_CHECK_PLIST}"
+  fi
+  MIC_CHECK_LABEL=""
+  MIC_CHECK_PLIST=""
+}
+
+mic_check_interrupted() {
+  echo
+  info "  setup interrupted; stopping the temporary Microphone check"
+  cleanup_mic_check
+  trap - EXIT INT TERM HUP
+  exit 130
+}
+
+# Ask macOS for Microphone access by running blackhole-capture
+# --microphone-status through launchd, the way the bridge runs it, so the
+# permission belongs to blackhole-capture itself. The helper reports its own
+# Microphone authorization (bhcap: microphone access authorized, denied,
+# restricted or not-determined). Starting capture is not proof of access,
+# because denied access can still deliver silence, and the helper's normal
+# startup lines (device input format, set max frames, client format) are not
+# errors. Wait until the helper reports a decision, reports an error and
+# exits, or the wait times out.
 request_microphone_access() {
   local capture="${OWNTONE_PREFIX}/bin/blackhole-capture"
   local label="com.${USER}.syncroom-mic-check"
   local domain="gui/$(id -u)"
   local plist log waited=0 timeout="${SYNCROOM_MIC_WAIT_SECS:-180}"
-  local result="timeout"
+  local result="timeout" state="" supported=1 not_running=0
+  local args_xml
 
   if [[ ! -x "${capture}" ]]; then
     info "  warning: ${capture} not found; skipping the Microphone permission step"
@@ -624,10 +655,21 @@ request_microphone_access() {
     return 0
   fi
 
+  # Helpers built before --microphone-status existed treat it as a device name
+  # and fail, so run those without it and fall back to capture output.
+  if ! grep -a -q -- "--microphone-status" "${capture}" 2>/dev/null; then
+    supported=0
+  fi
+
   mkdir -p "${AGENTS_DIR}" "${OWNTONE_PREFIX}/var/log"
   plist="${AGENTS_DIR}/${label}.plist"
   log="${OWNTONE_PREFIX}/var/log/mic-check.log"
   rm -f "${log}"
+  args_xml="		<string>${capture}</string>"
+  if [[ "${supported}" -eq 1 ]]; then
+    args_xml="${args_xml}
+		<string>--microphone-status</string>"
+  fi
   cat > "${plist}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -637,7 +679,7 @@ request_microphone_access() {
 	<string>${label}</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>${capture}</string>
+${args_xml}
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
@@ -649,45 +691,95 @@ request_microphone_access() {
 </plist>
 EOF
 
+  MIC_CHECK_LABEL="${label}"
+  MIC_CHECK_PLIST="${plist}"
+  MIC_CHECK_DOMAIN="${domain}"
+  trap mic_check_interrupted INT TERM HUP
+  trap cleanup_mic_check EXIT
+
   launchctl bootout "${domain}/${label}" >/dev/null 2>&1 || true
   if ! launchctl bootstrap "${domain}" "${plist}"; then
     info "  could not start blackhole-capture through launchd"
-    rm -f "${plist}"
+    cleanup_mic_check
+    trap - EXIT INT TERM HUP
     return 0
   fi
   info "  started blackhole-capture through launchd. If macOS asks for Microphone access, click Allow."
 
   while (( waited < timeout )); do
-    if [[ -f "${log}" ]] && grep -q "bhcap: capturing" "${log}"; then
-      result="ok"
-      break
+    if [[ -f "${log}" ]]; then
+      if grep -q "^bhcap: microphone access authorized" "${log}"; then
+        result="granted"
+        break
+      fi
+      if grep -q "^bhcap: microphone access denied" "${log}"; then
+        result="denied"
+        break
+      fi
+      if grep -q "^bhcap: microphone access restricted" "${log}"; then
+        result="restricted"
+        break
+      fi
     fi
-    if [[ -f "${log}" ]] && grep -q "^bhcap:" "${log}"; then
-      result="failed"
-      break
+
+    state="$(launchctl print "${domain}/${label}" 2>/dev/null || true)"
+    if printf '%s\n' "${state}" | grep -q "state = running"; then
+      not_running=0
+    elif (( waited < 5 )); then
+      # launchd may not report the job as running straight after bootstrap.
+      not_running=0
+    else
+      # Not running: still starting, already finished, or never started.
+      # Only decide once it has stayed that way for a few checks, and look at
+      # the log again first, because the helper may have just written its result.
+      not_running=$((not_running + 1))
+      if (( not_running >= 3 )); then
+        sleep 1
+        if [[ -f "${log}" ]] && grep -q "^bhcap: microphone access authorized" "${log}"; then
+          result="granted"
+        elif [[ -f "${log}" ]] && grep -q "^bhcap: microphone access denied" "${log}"; then
+          result="denied"
+        elif [[ -f "${log}" ]] && grep -q "^bhcap: microphone access restricted" "${log}"; then
+          result="restricted"
+        elif [[ "${supported}" -eq 0 && -f "${log}" ]] && grep -q "bhcap: capturing" "${log}"; then
+          result="unverified"
+        else
+          result="failed"
+        fi
+        break
+      fi
     fi
-    if ! launchctl print "${domain}/${label}" 2>/dev/null | grep -q "state = running"; then
-      # Give launchd a moment to write the log before deciding.
-      sleep 1
-      if [[ -f "${log}" ]] && grep -q "bhcap: capturing" "${log}"; then result="ok"; else result="failed"; fi
+    # An older helper cannot report its permission. Once it is capturing, stop
+    # waiting, but do not claim that access is granted.
+    if [[ "${supported}" -eq 0 && -f "${log}" ]] && grep -q "bhcap: capturing" "${log}"; then
+      result="unverified"
       break
     fi
     sleep 1
     waited=$((waited + 1))
   done
 
-  launchctl bootout "${domain}/${label}" >/dev/null 2>&1 || true
-  rm -f "${plist}"
+  cleanup_mic_check
+  trap - EXIT INT TERM HUP
 
   case "${result}" in
-    ok)
-      info "  blackhole-capture started; Microphone access is granted" ;;
+    granted)
+      info "  Microphone access is granted to blackhole-capture" ;;
+    denied)
+      info "  Microphone access is denied for blackhole-capture."
+      info "  Allow blackhole-capture in System Settings > Privacy & Security > Microphone, then run setup again." ;;
+    restricted)
+      info "  Microphone access is restricted for blackhole-capture, for example by a profile or Screen Time."
+      info "  SyncRoom cannot capture BlackHole until that restriction is lifted." ;;
+    unverified)
+      info "  blackhole-capture started, but this build cannot report its Microphone permission."
+      info "  Check that blackhole-capture is allowed in System Settings > Privacy & Security > Microphone." ;;
     failed)
-      info "  blackhole-capture did not start. Its output:"
+      info "  blackhole-capture stopped without reporting its Microphone permission. Its output:"
       if [[ -s "${log}" ]]; then sed 's/^/    /' "${log}"; else info "    (no output)"; fi
-      info "  If Microphone access was denied, allow blackhole-capture in System Settings > Privacy & Security > Microphone, then run setup again." ;;
+      info "  Fix the error above if there is one, then run setup again." ;;
     timeout)
-      info "  blackhole-capture did not start within ${timeout} seconds. Its output:"
+      info "  Microphone access was not decided within ${timeout} seconds. Its output:"
       if [[ -s "${log}" ]]; then sed 's/^/    /' "${log}"; else info "    (no output)"; fi
       info "  If a Microphone prompt is still open, answer it. Otherwise allow blackhole-capture in System Settings > Privacy & Security > Microphone, then run setup again." ;;
   esac

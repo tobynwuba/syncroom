@@ -76,7 +76,7 @@ cd syncroom
 
 Two interactive prompts:
 
-1. **Microphone permission**: setup starts `blackhole-capture` through launchd, the way it runs normally, so macOS asks once for Microphone access for `blackhole-capture` itself. Click Allow. Setup waits until capture starts, and shows the error if it does not.
+1. **Microphone permission**: setup starts `blackhole-capture` through launchd, the way it runs normally, so macOS asks once for Microphone access for `blackhole-capture` itself. Click Allow. `blackhole-capture --microphone-status` reports its own Microphone permission, and setup waits until that is granted or denied. Starting capture alone does not prove access, because denied access can still deliver silence. If the helper stops with an error, setup shows it.
 2. **Soloist API key + Spotify Connect** — the installer opens Spotify's developer dashboard, runs `soloist setup-api-key`, then `soloist --pair` so you can tap **SyncRoom** in the Spotify app.
 
 When it finishes, open `http://localhost:8080` (or `http://<mac-lan-ip>:8080` from your phone) and optionally add it to the home screen as a PWA. Uninstall with `./uninstall.sh`. It asks before stopping anything and removes only the files SyncRoom installed, keeping config, the OwnTone database and Soloist pairing unless you pass `--purge`. Other files under the install folder, such as source trees, media, notes, patches, backups and logs, are left alone.
