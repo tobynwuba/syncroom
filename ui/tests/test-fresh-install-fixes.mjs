@@ -19,6 +19,8 @@ import {
   resolvePresets,
   detectActivePreset,
   buildUnifiedState,
+  defaultAllSpeakersOutputs,
+  isComputerAirPlayOutput,
 } from "../lib/unified-state.mjs";
 import { createHttpServer, diagnoseOutputFailure } from "../lib/http-api.mjs";
 
@@ -60,6 +62,33 @@ try {
   ok("wildcard preset resolves to all visible outputs", resolved["all-speakers"].outputs.join(",") === "3,4,5");
   const allSelected = visible.map((o) => ({ ...o, selected: true }));
   ok("detectActivePreset matches wildcard when all visible outputs selected", detectActivePreset(allSelected, DEFAULT_PRESETS) === "all-speakers");
+
+  // Fresh-install network: KEF over AirPlay 2 and Chromecast, a Cast group-free
+  // Chromecast speaker, local aux, another MacBook, and an unpaired Apple TV.
+  const freshOutputs = [
+    { id: "kef-cast", name: "LSX II-0442b6", type: "Chromecast", selected: false },
+    { id: "kef-ap", name: "LSX II-0442b6", type: "AirPlay 2", selected: false },
+    { id: "aux", name: "This Mac (Local)", type: "Pulseaudio", selected: false },
+    { id: "bedroom", name: "Bedroom speaker", type: "Chromecast", selected: false },
+    { id: "blessing", name: "Blessing\u2019s MacBook Air", type: "AirPlay 2", selected: false },
+    { id: "mbp", name: "Toby\u2019s MacBook Pro (2)", type: "AirPlay 2", selected: false, requires_auth: true },
+    { id: "atv", name: "Apple TV", type: "AirPlay 2", selected: false, needs_auth_key: true },
+    { id: "kef-ap-unpaired-dup", name: "Study KEF", type: "Chromecast", selected: false },
+    { id: "study-ap", name: "Study KEF", type: "AirPlay 2", selected: false, needs_auth_key: true },
+  ];
+  const defaults = defaultAllSpeakersOutputs(freshOutputs).map((o) => o.id);
+  ok("default All Speakers picks AirPlay for a speaker on two protocols", defaults.includes("kef-ap") && !defaults.includes("kef-cast"));
+  ok("default All Speakers keeps local aux and Chromecast-only speakers", defaults.includes("aux") && defaults.includes("bedroom"));
+  ok("default All Speakers excludes other computers' AirPlay receivers", !defaults.includes("blessing") && !defaults.includes("mbp"));
+  ok("default All Speakers excludes unpaired receivers", !defaults.includes("atv"));
+  ok("default All Speakers falls back to Chromecast when the AirPlay duplicate is unpaired", defaults.includes("kef-ap-unpaired-dup") && !defaults.includes("study-ap"));
+  ok("computer detection ignores non-AirPlay outputs", !isComputerAirPlayOutput({ name: "MacBook speaker", type: "Chromecast" }));
+  const freshResolved = resolvePresets(freshOutputs, {
+    ...DEFAULT_PRESETS,
+    custom: { label: "Custom", outputs: ["Blessing\u2019s MacBook Air", "Apple TV", "LSX II-0442b6"] },
+  });
+  ok("wildcard preset resolves to default speaker set", freshResolved["all-speakers"].outputs.join(",") === defaults.join(","));
+  ok("custom preset can still include computers, unpaired receivers and picks AirPlay duplicate", freshResolved.custom.outputs.join(",") === "blessing,atv,kef-ap");
 
   ok("rejects empty preset name", !validatePresetInput({ label: "  ", outputs: ["A"] }).ok);
   ok("rejects empty preset outputs", !validatePresetInput({ label: "Desk", outputs: [] }).ok);
@@ -183,6 +212,40 @@ try {
     r = await fetch(base + "/api/settings/device-name", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ device_name: "SyncRoom (Living Room)" }) });
     j = await r.json();
     ok("PUT /api/settings/device-name updates device name", r.status === 200 && j.device_name === "SyncRoom (Living Room)" && j.state.spotify.device_name === "SyncRoom (Living Room)");
+
+    // Preset apply: bulk set fails and the per-output fallback also fails.
+    presetsStore["apple-tv"] = { label: "Apple TV", outputs: ["Apple TV"] };
+    mockOutputs[0].selected = false;
+    mockOutputs[0].needs_auth_key = true;
+    mockOutputs[0].requires_auth = true;
+    const realFetch = mockOwntone.owntoneFetch;
+    mockOwntone.owntoneFetch = async (ep, opts = {}) => {
+      if (ep === "/api/outputs/set") return { ok: false, status: 400, json: null, text: "" };
+      return realFetch(ep, opts);
+    };
+    r = await fetch(base + "/api/presets/apple-tv", { method: "POST" });
+    j = await r.json();
+    ok("applyPreset reports failure when the fallback cannot enable a speaker", r.status === 502 && j.ok === false && j.error.includes("Apple TV") && mockOutputs[0].selected === false);
+
+    // Fallback succeeds: report ok.
+    mockOwntone.owntoneFetch = async (ep, opts = {}) => {
+      if (ep === "/api/outputs/set") return { ok: false, status: 500, json: null, text: "" };
+      const body = opts.body ? JSON.parse(opts.body) : {};
+      const target = mockOutputs.find((o) => ep === "/api/outputs/" + o.id);
+      if (target && typeof body.selected === "boolean") {
+        target.selected = body.selected;
+        return { ok: true, status: 204, json: null, text: "" };
+      }
+      return realFetch(ep, opts);
+    };
+    r = await fetch(base + "/api/presets/desk-only-missing", { method: "POST" });
+    ok("applyPreset unknown preset is 404", r.status === 404);
+    presetsStore["local"] = { label: "Local", outputs: ["This Mac (Local)"] };
+    mockOutputs[1].selected = false;
+    r = await fetch(base + "/api/presets/local", { method: "POST" });
+    j = await r.json();
+    ok("applyPreset succeeds when the fallback applies the preset", r.status === 200 && j.ok === true && mockOutputs[1].selected === true);
+    mockOwntone.owntoneFetch = realFetch;
   } finally {
     srv.close();
   }

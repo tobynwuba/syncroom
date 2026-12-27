@@ -512,7 +512,9 @@ if (config && typeof config === "object") {
   if (keys.length === 0) {
     config.presets = { "all-speakers": { label: "All Speakers", outputs: ["*"] } };
   } else {
-    for (const k of keys) presets[k].outputs = names.slice();
+    // Presets exist but list no speakers yet: give them the default wildcard,
+    // which picks each speaker once and skips computers and unpaired receivers.
+    for (const k of keys) presets[k].outputs = ["*"];
     config.presets = presets;
   }
   if (!config.airplay_probe_label || config.airplay_probe_label === "AirPlay receiver") {

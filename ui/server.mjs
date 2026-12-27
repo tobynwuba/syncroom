@@ -226,11 +226,34 @@ const owntone = createOwntoneClient({
   onResync: () => auxDriftMonitor.noteResync(),
 });
 
+const OWNTONE_CONF_PATH =
+  process.env.OWNTONE_CONF_PATH ||
+  path.join(path.dirname(OWNTONE_LOG_PATH), "..", "..", "etc", "owntone.conf");
+let owntoneConfCache = { mtimeMs: -1, startBufferMs: parseStartBufferMs(null) };
+function readStartBufferMs() {
+  try {
+    const st = fs.statSync(OWNTONE_CONF_PATH);
+    if (st.mtimeMs !== owntoneConfCache.mtimeMs) {
+      owntoneConfCache = {
+        mtimeMs: st.mtimeMs,
+        startBufferMs: parseStartBufferMs(fs.readFileSync(OWNTONE_CONF_PATH, "utf8")),
+      };
+    }
+  } catch {
+    owntoneConfCache = { mtimeMs: -1, startBufferMs: parseStartBufferMs(null) };
+  }
+  return owntoneConfCache.startBufferMs;
+}
+function auxBufferTargetMs() {
+  return pulseBufferTargetMs(readStartBufferMs(), pulseOutputOffsetMs(state.owntone?.outputs));
+}
+
 auxDriftMonitor = createAuxDriftMonitor({
-  getOwntoneState: () => state.owntone,
-  getStartBufferMs: () => parseStartBufferMs(OWNTONE_LOG_PATH),
+  state,
   log,
-  onChange: broadcastState,
+  onChange: () => broadcastState(),
+  tracker: createAuxDriftTracker({ bufferTargetMs: auxBufferTargetMs() }),
+  getBufferTargetMs: auxBufferTargetMs,
 });
 
 const soloist = createSoloistClient({

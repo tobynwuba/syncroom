@@ -344,19 +344,89 @@ export function createHttpServer({
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ outputs: preset.outputs }),
     });
+    const targetSet = new Set(preset.outputs.map(String));
+    const label = presets[name].label;
     if (!res.ok) {
-      const targetSet = new Set(preset.outputs);
-      await Promise.all(
-        outputs.map((o) =>
-          owntone.owntoneFetch("/api/outputs/" + encodeURIComponent(o.id), {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ selected: targetSet.has(String(o.id)) }),
-          })
-        )
+      // Fall back to switching each output individually, then check the result
+      // instead of assuming it worked.
+      const results = await Promise.all(
+        outputs.map(async (o) => {
+          const want = targetSet.has(String(o.id));
+          if (Boolean(o.selected) === want) return { output: o, ok: true, skipped: true };
+          try {
+            const one = await owntone.owntoneFetch("/api/outputs/" + encodeURIComponent(o.id), {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ selected: want }),
+            });
+            return { output: o, ok: Boolean(one.ok), status: one.status, want };
+          } catch (err) {
+            return { output: o, ok: false, status: 0, want, error: err.message };
+          }
+        })
       );
+      await owntone.refreshOwnTone(false);
+      const after = new Map(visibleOutputs().map((o) => [String(o.id), o]));
+      const failed = [];
+      for (const r of results) {
+        const id = String(r.output.id);
+        const want = targetSet.has(id);
+        const now = after.get(id);
+        const selectedNow = now ? Boolean(now.selected) : Boolean(r.output.selected);
+        if (!r.ok || selectedNow !== want) {
+          failed.push({ id, name: r.output.name, output: now || r.output, status: r.status || res.status, want });
+        }
+      }
+      // Target speakers that are no longer reported cannot have been enabled.
+      for (const id of targetSet) {
+        if (!after.has(id) && !failed.some((f) => f.id === id)) {
+          failed.push({ id, name: id, output: null, status: res.status, want: true });
+        }
+      }
+      if (failed.length) {
+        const logTail = readRecentLogTail(OWNTONE_LOG_PATH);
+        const first = failed.find((f) => f.want) || failed[0];
+        const diag = diagnoseOutputFailure({
+          output: first.output || { name: first.name },
+          logTail,
+          action: first.want ? "select" : "update",
+          status: first.status,
+        });
+        const names = failed.map((f) => f.name).join(", ");
+        log("[Preset] Failed", name, "outputs:", names);
+        return {
+          ok: false,
+          status: 502,
+          preset: name,
+          code: diag.code,
+          error: "Could not apply preset \"" + label + "\" for: " + names + ". " + diag.error,
+          failed_outputs: failed.map((f) => ({ id: f.id, name: f.name })),
+          state: buildUnifiedState(),
+        };
+      }
+      return { ok: true, status: 200, preset: name, state: buildUnifiedState() };
     }
     await owntone.refreshOwnTone(false);
+    const afterSet = visibleOutputs();
+    const missing = afterSet.filter((o) => targetSet.has(String(o.id)) && !o.selected);
+    if (missing.length) {
+      const names = missing.map((o) => o.name).join(", ");
+      const diag = diagnoseOutputFailure({
+        output: missing[0],
+        logTail: readRecentLogTail(OWNTONE_LOG_PATH),
+        action: "select",
+        status: res.status,
+      });
+      return {
+        ok: false,
+        status: 502,
+        preset: name,
+        code: diag.code,
+        error: "Could not apply preset \"" + label + "\" for: " + names + ". " + diag.error,
+        failed_outputs: missing.map((o) => ({ id: String(o.id), name: o.name })),
+        state: buildUnifiedState(),
+      };
+    }
     return { ok: true, status: 200, preset: name, state: buildUnifiedState() };
   }
 

@@ -29,17 +29,63 @@ export function filterVisibleOutputs(outputs, { hideSelfAirPlay = true, localMac
   return list.filter((o) => o.selected || !isSelfAirPlayOutput(o, localMacNames));
 }
 
+/**
+ * True when an AirPlay output is a Mac (another computer, or this one).
+ * Macs advertise themselves as AirPlay receivers and usually need pairing.
+ */
+export function isComputerAirPlayOutput(output) {
+  const type = String(output?.type || "");
+  if (type !== "AirPlay" && type !== "AirPlay 2") return false;
+  const norm = normalizeOutputName(output?.name).replace(/\s*\(\d+\)$/, "");
+  return /\b(macbook|imac|mac mini|mac studio|mac pro)\b/.test(norm);
+}
+
+/** True when OwnTone says this receiver still needs AirPlay pairing. */
+export function isUnpairedOutput(output) {
+  return Boolean(output?.requires_auth || output?.needs_auth_key);
+}
+
+function isAirPlayType(output) {
+  const type = String(output?.type || "");
+  return type === "AirPlay" || type === "AirPlay 2";
+}
+
+/**
+ * Outputs the default "All Speakers" wildcard selects:
+ * one entry per physical speaker, preferring AirPlay when the same speaker
+ * also appears over Chromecast, and skipping receivers that still need
+ * pairing and other computers' AirPlay receivers. Those stay available for
+ * custom presets, which list speakers by name.
+ */
+export function defaultAllSpeakersOutputs(outputs) {
+  const list = Array.isArray(outputs) ? outputs : [];
+  const candidates = list.filter((o) => !isUnpairedOutput(o) && !isComputerAirPlayOutput(o));
+  const chosen = new Map();
+  for (const o of candidates) {
+    const key = normalizeOutputName(o.name);
+    const prev = chosen.get(key);
+    if (!prev || (!isAirPlayType(prev) && isAirPlayType(o))) chosen.set(key, o);
+  }
+  const keep = new Set([...chosen.values()].map((o) => String(o.id)));
+  return list.filter((o) => keep.has(String(o.id)));
+}
+
 /** Resolve preset output names to the ids OwnTone currently reports. */
 export function resolvePresets(outputs, presetConfig) {
   const list = Array.isArray(outputs) ? outputs : [];
   const byName = new Map();
-  for (const o of list) byName.set(String(o.name).toLowerCase(), o);
+  for (const o of list) {
+    const key = String(o.name).toLowerCase();
+    const prev = byName.get(key);
+    // Same name over two protocols: prefer the AirPlay entry.
+    if (!prev || (!isAirPlayType(prev) && isAirPlayType(o))) byName.set(key, o);
+  }
   const resolved = {};
   for (const [id, p] of Object.entries(presetConfig || {})) {
     const rawOutputs = Array.isArray(p?.outputs) ? p.outputs : [];
     const isWildcard = rawOutputs.includes("*");
     const ids = isWildcard
-      ? list.map((o) => String(o.id))
+      ? defaultAllSpeakersOutputs(list).map((o) => String(o.id))
       : rawOutputs
           .map((n) => byName.get(String(n).toLowerCase())?.id)
           .filter((v) => v !== undefined && v !== null)
