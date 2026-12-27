@@ -9,7 +9,7 @@
 set -u
 S=/Users/YOUR_USER/audio/soloist
 exec "${S}/bin/soloist" \
-  --device-name "SyncRoom" \
+  --device-name "SYNCROOM_DEVICE_NAME" \
   --data-dir "${S}/data" \
   --cache-dir "${S}/cache" \
   --audio-device BlackHole2ch_UID \

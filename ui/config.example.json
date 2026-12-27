@@ -5,30 +5,19 @@
   "soloist_ws_url": "ws://127.0.0.1:8081",
   "airplay_probe_host": "",
   "airplay_probe_port": 7000,
-  "airplay_probe_label": "Living Room Speakers",
+  "airplay_probe_label": "AirPlay Speaker",
   "owntone_launchd_label": "com.YOUR_USER.owntone",
   "connect_device_name": "SyncRoom",
   "auto_pause_idle_sec": 20,
+  "hide_self_airplay": true,
   "owntone_log_path": "",
   "audio_home": "",
   "karaoke_python": "",
   "karaoke_models_dir": "",
   "presets": {
-    "whole-flat": {
-      "label": "Whole Flat",
-      "outputs": ["Living Room Speakers", "Aux Speaker", "Bedroom Speaker"]
-    },
-    "living-room": {
-      "label": "Living Room",
-      "outputs": ["Living Room Speakers", "Aux Speaker"]
-    },
-    "bedroom": {
-      "label": "Bedroom",
-      "outputs": ["Bedroom Speaker"]
-    },
-    "living-room-speakers": {
-      "label": "Living Room Speakers Only",
-      "outputs": ["Living Room Speakers"]
+    "all-speakers": {
+      "label": "All Speakers",
+      "outputs": ["*"]
     }
   }
 }

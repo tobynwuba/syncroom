@@ -48,7 +48,7 @@ syncroom: set up and manage a Homebrew install of SyncRoom
 
 Usage:
   syncroom setup [options]
-  syncroom start | stop | status
+  syncroom start | stop | status | open | pair
   syncroom uninstall [options]
 
 setup options:
@@ -151,6 +151,318 @@ config_needs_discovery() {
   ' "${cfg}"
 }
 
+ui_port() {
+  local cfg="${PREFIX}/syncroom-config.json"
+  local port="8080"
+  if [[ -f "${cfg}" ]]; then
+    local parsed=""
+    parsed="$(python3 - "${cfg}" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    p = int(d.get("port", 8080))
+    if 1 <= p <= 65535:
+        print(p)
+except Exception:
+    pass
+PY
+)"
+    [[ -n "${parsed}" ]] && port="${parsed}"
+  fi
+  echo "${port}"
+}
+
+lan_ip() {
+  local ip="" iface=""
+  for iface in en0 en1; do
+    ip="$(ipconfig getifaddr "${iface}" 2>/dev/null || true)"
+    [[ -n "${ip}" ]] && { echo "${ip}"; return 0; }
+  done
+  iface="$(route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}' || true)"
+  if [[ -n "${iface}" ]]; then
+    ip="$(ipconfig getifaddr "${iface}" 2>/dev/null || true)"
+    [[ -n "${ip}" ]] && { echo "${ip}"; return 0; }
+  fi
+  echo ""
+}
+
+local_mdns_host() {
+  local h=""
+  h="$(scutil --get LocalHostName 2>/dev/null || true)"
+  [[ -n "${h}" ]] && echo "${h}.local" || echo ""
+}
+
+ui_responding() {
+  local port="$1"
+  curl -fsS --max-time 2 "http://127.0.0.1:${port}/api/state" >/dev/null 2>&1
+}
+
+wait_for_ui() {
+  local port="$1"
+  local secs="${2:-15}"
+  local i
+  for i in $(seq 1 "${secs}"); do
+    if ui_responding "${port}"; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+print_ui_urls() {
+  local wait_secs="${1:-0}"
+  local port ip mdns ok=0
+  port="$(ui_port)"
+  if [[ "${wait_secs}" -gt 0 ]]; then
+    if wait_for_ui "${port}" "${wait_secs}"; then
+      ok=1
+    fi
+  elif ui_responding "${port}"; then
+    ok=1
+  fi
+  ip="$(lan_ip)"
+  mdns="$(local_mdns_host)"
+  info ""
+  if [[ "${ok}" -eq 1 ]]; then
+    info "SyncRoom UI is ready:"
+  else
+    info "SyncRoom UI (not responding yet on port ${port}; check ${PREFIX}/ui/audio-ui.log):"
+  fi
+  info "  This Mac:    http://localhost:${port}"
+  if [[ -n "${ip}" ]]; then
+    info "  Phone / LAN: http://${ip}:${port}"
+  elif [[ -n "${mdns}" ]]; then
+    info "  Phone / LAN: http://${mdns}:${port}"
+  else
+    info "  Phone / LAN: http://<this-mac-lan-ip>:${port}"
+  fi
+  if [[ -n "${ip}" && -n "${mdns}" ]]; then
+    info "  mDNS:        http://${mdns}:${port}"
+  fi
+}
+
+connect_device_name_from_install() {
+  local cfg="${PREFIX}/syncroom-config.json"
+  local script="${PREFIX}/soloist/bin/start-soloist.sh"
+  local name=""
+  if [[ -f "${script}" ]]; then
+    name="$(python3 - "${script}" <<'PY' 2>/dev/null || true
+import re, sys
+txt = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
+m = re.search(r'--device-name\s+"([^"]+)"', txt)
+if m:
+    print(m.group(1).strip())
+PY
+)"
+  fi
+  if [[ -z "${name}" && -f "${cfg}" ]]; then
+    name="$(python3 - "${cfg}" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    v = str(d.get("connect_device_name") or "").strip()
+    if v:
+        print(v)
+except Exception:
+    pass
+PY
+)"
+  fi
+  if [[ -n "${name}" && "${name}" != "SyncRoom" ]]; then
+    echo "${name}"
+    return 0
+  fi
+  local mac_name=""
+  mac_name="$(scutil --get ComputerName 2>/dev/null || hostname -s 2>/dev/null || true)"
+  mac_name="$(python3 - "${mac_name}" <<'PY' 2>/dev/null || true
+import re, sys
+s = sys.argv[1].replace("\u2019", "'").replace("\u2018", "'")
+s = re.sub(r'[\r\n\t"\\]+', " ", s).strip()
+s = re.sub(r"\s+", " ", s)
+print(s[:40])
+PY
+)"
+  if [[ -n "${mac_name}" ]]; then
+    echo "SyncRoom (${mac_name})"
+  else
+    echo "SyncRoom"
+  fi
+}
+
+soloist_is_paired() {
+  local data_dir="${PREFIX}/soloist/data"
+  [[ -d "${data_dir}" ]] && [[ -n "$(ls -A "${data_dir}" 2>/dev/null)" ]]
+}
+
+# Trigger macOS Local Network permission for OwnTone during setup by briefly
+# probing one discovered network speaker while OwnTone is stopped (no audio is
+# played). macOS grants Local Network access per binary and only prompts on the
+# first outbound LAN connection, so if no network speakers are online yet the
+# prompt will appear when you first select one.
+trigger_local_network_permission() {
+  local player_json="" outputs_json="" i
+  for i in $(seq 1 15); do
+    outputs_json="$(curl -fsS --max-time 2 "http://127.0.0.1:3689/api/outputs" 2>/dev/null || true)"
+    [[ -n "${outputs_json}" ]] && break
+    sleep 1
+  done
+  [[ -n "${outputs_json}" ]] || return 0
+
+  player_json="$(curl -fsS --max-time 2 "http://127.0.0.1:3689/api/player" 2>/dev/null || true)"
+  local player_state=""
+  player_state="$(python3 - "${player_json}" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    print(json.loads(sys.argv[1] or "{}").get("state", ""))
+except Exception:
+    pass
+PY
+)"
+  if [[ "${player_state}" == "play" ]]; then
+    info "  OwnTone is currently playing; skipping Local Network probe to avoid interrupting audio."
+    return 0
+  fi
+
+  local comp_name local_host candidate=""
+  comp_name="$(scutil --get ComputerName 2>/dev/null || true)"
+  local_host="$(scutil --get LocalHostName 2>/dev/null || true)"
+  candidate="$(python3 - "${outputs_json}" "${comp_name}" "${local_host}" <<'PY' 2>/dev/null || true
+import json, re, sys
+def norm(s):
+    return re.sub(r"\s+", " ", (s or "").replace("\u2019", "'").replace("\u2018", "'").strip()).lower()
+data = json.loads(sys.argv[1] or "{}")
+self_names = {norm(x) for x in sys.argv[2:4] if x and x.strip()}
+net_types = {"AirPlay", "AirPlay 2", "Chromecast"}
+for o in data.get("outputs") or []:
+    if o.get("type") not in net_types:
+        continue
+    if o.get("selected"):
+        print("ALREADY_SELECTED")
+        sys.exit(0)
+    if o.get("requires_auth") or o.get("needs_auth_key") or o.get("has_password"):
+        continue
+    n = norm(o.get("name"))
+    n_base = re.sub(r"\s*\(\d+\)$", "", n)
+    if n in self_names or n_base in self_names:
+        continue
+    print(f"{o.get('id')}\t{o.get('name')}")
+    sys.exit(0)
+PY
+)"
+
+  if [[ "${candidate}" == "ALREADY_SELECTED" ]]; then
+    return 0
+  fi
+  if [[ -z "${candidate}" ]]; then
+    info "  No network speakers discovered yet for Local Network check."
+    info "  Note: macOS grants Local Network access per background service only when it first"
+    info "  connects to a speaker, so macOS may ask to allow owntone the first time you select one."
+    return 0
+  fi
+
+  local spk_id spk_name code=""
+  spk_id="${candidate%%$'\t'*}"
+  spk_name="${candidate#*$'\t'}"
+  info ""
+  info "Checking macOS Local Network access for OwnTone (probing ${spk_name}, no audio played)..."
+  info "  If macOS asks whether owntone can find devices on local networks, click Allow."
+
+  code="$(curl -sS -o /dev/null -w "%{http_code}" --max-time 15 -X PUT \
+    -H "Content-Type: application/json" \
+    -d '{"selected":true}' \
+    "http://127.0.0.1:3689/api/outputs/${spk_id}" 2>/dev/null || echo "000")"
+  curl -fsS --max-time 5 -X PUT \
+    -H "Content-Type: application/json" \
+    -d '{"selected":false}' \
+    "http://127.0.0.1:3689/api/outputs/${spk_id}" >/dev/null 2>&1 || true
+
+  if [[ "${code}" == "200" || "${code}" == "204" ]]; then
+    info "  Local Network access verified for OwnTone."
+    return 0
+  fi
+
+  info "  OwnTone could not reach ${spk_name} yet (HTTP ${code})."
+  info "  Allow owntone in System Settings > Privacy & Security > Local Network."
+  if [[ -t 0 ]]; then
+    local reply=""
+    read -r -p "  Press Enter to retry once you have clicked Allow (or type s to skip): " reply || true
+    if [[ "${reply}" != "s" && "${reply}" != "S" ]]; then
+      code="$(curl -sS -o /dev/null -w "%{http_code}" --max-time 15 -X PUT \
+        -H "Content-Type: application/json" \
+        -d '{"selected":true}' \
+        "http://127.0.0.1:3689/api/outputs/${spk_id}" 2>/dev/null || echo "000")"
+      curl -fsS --max-time 5 -X PUT \
+        -H "Content-Type: application/json" \
+        -d '{"selected":false}' \
+        "http://127.0.0.1:3689/api/outputs/${spk_id}" >/dev/null 2>&1 || true
+      if [[ "${code}" == "200" || "${code}" == "204" ]]; then
+        info "  Local Network access verified for OwnTone."
+      else
+        info "  Still could not reach ${spk_name} (HTTP ${code}); continuing setup."
+      fi
+    fi
+  fi
+}
+
+run_soloist_pairing() {
+  local soloist_bin="${PREFIX}/soloist/bin/soloist"
+  local data_dir="${PREFIX}/soloist/data"
+  local portal_url="https://developer.spotify.com/dashboard"
+  [[ -x "${soloist_bin}" ]] || die "Soloist is not installed at ${soloist_bin}"
+  mkdir -p "${data_dir}"
+  local dev_name
+  dev_name="$(connect_device_name_from_install)"
+
+  info ""
+  info "Spotify Soloist setup (device name: ${dev_name})"
+  info "  SyncRoom web UI is already running while you pair."
+  info "  Step 1: Soloist needs a Spotify Soloist API key (one-time)."
+  open "${portal_url}" 2>/dev/null || info "  Open ${portal_url} in a browser"
+  "${soloist_bin}" setup-api-key --data-dir "${data_dir}"
+
+  info ""
+  info "  Step 2: Pair Spotify Connect."
+  info "    1. This Mac will appear in Spotify as: ${dev_name}"
+  info "    2. Open Spotify on your phone or Mac -> Devices (Connect) -> tap \"${dev_name}\""
+  info "    3. Wait for pairing to finish (or press Ctrl-C to skip and run \"syncroom pair\" later)"
+  set +e
+  "${soloist_bin}" -n "${dev_name}" --data-dir "${data_dir}" --pair
+  local pair_status=$?
+  set -e
+  if [[ "${pair_status}" -ne 0 ]]; then
+    info "  soloist --pair exited with status ${pair_status} (continuing; you can re-pair anytime with: syncroom pair)"
+  else
+    info "  Soloist pairing finished."
+  fi
+}
+
+load_agent_if_needed() {
+  local name="$1"
+  local loaded_before="$2"
+  local restart="$3"
+  local plist_before_dir="$4"
+  local label plist
+  label="$(label_for "${name}")"
+  plist="${AGENTS_DIR}/${label}.plist"
+  [[ -f "${plist}" ]] || return 0
+  if [[ " ${loaded_before} " == *" ${name} "* ]]; then
+    if [[ "${restart}" -eq 1 ]]; then
+      launchctl bootout "$(domain)/${label}" >/dev/null 2>&1 || true
+      launchctl bootstrap "$(domain)" "${plist}"
+      info "  restarted ${label}"
+    elif [[ -f "${plist_before_dir}/${label}.plist" ]] && ! cmp -s "${plist_before_dir}/${label}.plist" "${plist}"; then
+      info "  ${label} is running with its previous plist; apply it with: syncroom setup --restart"
+    else
+      info "  ${label} already running, left alone"
+    fi
+  else
+    launchctl bootout "$(domain)/${label}" >/dev/null 2>&1 || true
+    launchctl bootstrap "$(domain)" "${plist}"
+    info "  loaded ${label}"
+  fi
+}
+
 # Write syncroom-config.json from OwnTone's output list, but only when the
 # config is missing or has no speakers, and only once OwnTone answers with at
 # least one speaker. Otherwise leave it for the next start.
@@ -174,7 +486,9 @@ discover_speakers_if_needed() {
   fi
   local node_bin="node"
   command -v node >/dev/null 2>&1 || node_bin="$(brew --prefix 2>/dev/null)/bin/node"
-  CONFIG_PATH="${cfg}" OWNTONE_PREFIX="${PREFIX}/owntone" USER_NAME="${USER}" OUTPUTS_JSON="${json}" "${node_bin}" <<'NODE'
+  local dev_name
+  dev_name="$(connect_device_name_from_install)"
+  CONFIG_PATH="${cfg}" OWNTONE_PREFIX="${PREFIX}/owntone" USER_NAME="${USER}" CONNECT_DEVICE_NAME="${dev_name}" OUTPUTS_JSON="${json}" "${node_bin}" <<'NODE'
 const fs = require("fs");
 const path = process.env.CONFIG_PATH;
 let data;
@@ -196,7 +510,7 @@ if (config && typeof config === "object") {
   const presets = config.presets && typeof config.presets === "object" ? config.presets : {};
   const keys = Object.keys(presets);
   if (keys.length === 0) {
-    config.presets = { "whole-home": { label: "Whole Home", outputs: names } };
+    config.presets = { "all-speakers": { label: "All Speakers", outputs: ["*"] } };
   } else {
     for (const k of keys) presets[k].outputs = names.slice();
     config.presets = presets;
@@ -214,10 +528,11 @@ if (config && typeof config === "object") {
     airplay_probe_port: 7000,
     airplay_probe_label: airplay ? airplay.name : "AirPlay receiver",
     owntone_launchd_label: "com." + process.env.USER_NAME + ".owntone",
-    connect_device_name: "SyncRoom",
+    connect_device_name: process.env.CONNECT_DEVICE_NAME || "SyncRoom",
+    hide_self_airplay: true,
     auto_pause_idle_sec: 20,
     owntone_log_path: process.env.OWNTONE_PREFIX.replace(/\/+$/, "") + "/var/log/owntone.log",
-    presets: { "whole-home": { label: "Whole Home", outputs: names } },
+    presets: { "all-speakers": { label: "All Speakers", outputs: ["*"] } },
   };
 }
 fs.writeFileSync(path, JSON.stringify(config, null, 2) + "\n");
@@ -287,6 +602,8 @@ cmd_setup() {
     --keep-config
     --no-start
     --defer-config
+    --defer-soloist-pair
+    --quiet-summary
   )
   [[ -n "${HELPERS_DIR}" ]] && args+=(--helpers-dir "${HELPERS_DIR}")
   [[ "${skip_soloist}" -eq 1 ]] && args+=(--skip-soloist)
@@ -301,35 +618,37 @@ cmd_setup() {
   fi
 
   info ""
-  info "Starting LaunchAgents..."
-  for name in "${AGENT_NAMES[@]}"; do
-    label="$(label_for "${name}")"
-    plist="${AGENTS_DIR}/${label}.plist"
-    [[ -f "${plist}" ]] || continue
-    if [[ " ${loaded_before} " == *" ${name} "* ]]; then
-      if [[ "${restart}" -eq 1 ]]; then
-        launchctl bootout "$(domain)/${label}" >/dev/null 2>&1 || true
-        launchctl bootstrap "$(domain)" "${plist}"
-        info "  restarted ${label}"
-      elif [[ -f "${plist_before_dir}/${label}.plist" ]] && ! cmp -s "${plist_before_dir}/${label}.plist" "${plist}"; then
-        info "  ${label} is running with its previous plist; apply it with: syncroom setup --restart"
-      else
-        info "  ${label} already running, left alone"
-      fi
+  info "Starting core audio services..."
+  for name in pulseaudio owntone blackhole-bridge; do
+    load_agent_if_needed "${name}" "${loaded_before}" "${restart}" "${plist_before_dir}"
+  done
+
+  trigger_local_network_permission
+  discover_speakers_if_needed
+
+  load_agent_if_needed "audio-ui" "${loaded_before}" "${restart}" "${plist_before_dir}"
+
+  if [[ "${skip_soloist}" -eq 0 && -x "${PREFIX}/soloist/bin/soloist" ]]; then
+    if soloist_is_paired; then
+      info "  Soloist pairing already present; keeping existing API key and pairing."
+    elif [[ -t 0 ]]; then
+      run_soloist_pairing
     else
-      launchctl bootout "$(domain)/${label}" >/dev/null 2>&1 || true
-      launchctl bootstrap "$(domain)" "${plist}"
-      info "  loaded ${label}"
+      info "  Soloist is not paired yet (non-interactive); run "syncroom pair" from Terminal."
     fi
+  fi
+
+  for name in soloist soloist-updater; do
+    load_agent_if_needed "${name}" "${loaded_before}" "${restart}" "${plist_before_dir}"
   done
   rm -rf "${plist_before_dir}"
 
-  discover_speakers_if_needed
+  print_ui_urls 15
 }
 
 cmd_start() {
   local name label plist
-  for name in "${AGENT_NAMES[@]}"; do
+  for name in pulseaudio owntone blackhole-bridge soloist soloist-updater; do
     label="$(label_for "${name}")"
     plist="${AGENTS_DIR}/${label}.plist"
     [[ -f "${plist}" ]] || { info "  ${label}: no plist, skipped"; continue; }
@@ -340,6 +659,18 @@ cmd_start() {
     fi
   done
   discover_speakers_if_needed
+  label="$(label_for audio-ui)"
+  plist="${AGENTS_DIR}/${label}.plist"
+  if [[ -f "${plist}" ]]; then
+    if agent_loaded "${label}"; then
+      info "  ${label} already running"
+    else
+      launchctl bootstrap "$(domain)" "${plist}" && info "  loaded ${label}"
+    fi
+  else
+    info "  ${label}: no plist, skipped"
+  fi
+  print_ui_urls 10
 }
 
 cmd_stop() {
@@ -372,8 +703,36 @@ cmd_status() {
   if [[ -x "${PREFIX}/owntone/sbin/owntone" ]]; then
     info "owntone: $("${PREFIX}/owntone/sbin/owntone" -v 2>&1 | head -1 || true)"
   fi
+  info "spotify device: $(connect_device_name_from_install)"
   [[ -f "${ROOT}/VERSION" ]] && info "syncroom: $(cat "${ROOT}/VERSION")"
+  print_ui_urls 0
   return 0
+}
+
+cmd_open() {
+  local port
+  port="$(ui_port)"
+  local url="http://localhost:${port}"
+  if ! ui_responding "${port}"; then
+    info "SyncRoom UI is not responding at ${url}. Start it first with: syncroom start"
+    return 1
+  fi
+  info "Opening ${url}"
+  open "${url}"
+}
+
+cmd_pair() {
+  local label plist was_running=0
+  label="$(label_for soloist)"
+  plist="${AGENTS_DIR}/${label}.plist"
+  if agent_loaded "${label}"; then
+    was_running=1
+    launchctl bootout "$(domain)/${label}" >/dev/null 2>&1 || true
+  fi
+  run_soloist_pairing
+  if [[ "${was_running}" -eq 1 && -f "${plist}" ]]; then
+    launchctl bootstrap "$(domain)" "${plist}" && info "  restarted ${label}"
+  fi
 }
 
 
@@ -614,6 +973,8 @@ case "${command}" in
   start) cmd_start "$@" ;;
   stop) cmd_stop "$@" ;;
   status) cmd_status "$@" ;;
+  open) cmd_open "$@" ;;
+  pair) cmd_pair "$@" ;;
   uninstall) cmd_uninstall "$@" ;;
   -h|--help|help) usage ;;
   *) usage; exit 1 ;;

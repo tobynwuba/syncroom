@@ -46,3 +46,29 @@ starts `blackhole-capture --microphone-status` through launchd to ask for Microp
 access, and waits until the helper reports that access is granted or denied.
 Starting capture alone does not prove access, because denied access can still
 deliver silence. If the helper stops with an error, setup shows it.
+
+## Fresh install workflow, permissions and commands
+
+- **UI addresses and commands:** `syncroom setup` and `syncroom start` verify that the
+  web UI is responding and print both the local (`http://localhost:8080`) and phone/LAN
+  addresses as their final output. `syncroom status` shows the same URLs alongside
+  service health, and `syncroom open` opens the UI in your default browser.
+- **Spotify Connect device name:** Fresh installs advertise each Mac under a distinct
+  default name (`SyncRoom (<Mac name>)`). Upgrades migrate the old generic `"SyncRoom"`
+  default to the per-Mac default while keeping existing Soloist pairing intact, and
+  preserve any custom name. You can also rename the Spotify Connect device directly in
+  **Settings & System** in the web UI; saving updates `start-soloist.sh` and restarts
+  Soloist right away without re-pairing. Use `syncroom pair` anytime to pair or re-pair.
+- **Room presets:** Fresh installs start with a generic `All Speakers` preset after
+  speaker discovery completes (before the UI starts). You can create, edit and delete
+  presets directly in the **Room Presets** card.
+- **AirPlay self-receiver and PIN pairing:** SyncRoom hides this Mac's own AirPlay
+  receiver by default (use `This Mac (Local)` for local playback instead). If another
+  AirPlay speaker requires verification, SyncRoom shows an inline PIN pairing form on
+  the speaker card.
+- **macOS Local Network permission:** During `syncroom setup`, after OwnTone starts and
+  while playback is stopped, setup probes one discovered network speaker (without playing
+  audio) to trigger macOS's Local Network prompt for `owntone` up front. Because macOS
+  grants Local Network access per binary and only prompts on the first outbound LAN
+  connection, if no network speakers are online during setup the prompt will appear the
+  first time you select one.

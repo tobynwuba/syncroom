@@ -11,13 +11,37 @@ let draggingKey = null;
 let toastTimer = null;
 let eventSource = null;
 let wakeRefreshTimer = null;
+let presetsEditMode = false;
+let editingPresetId = null;
+let deleteConfirmPresetId = null;
+let pairingOutputId = null;
+const pendingOutputIds = new Set();
+const speakerErrors = new Map();
 
-function showToast(msg) {
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function syncRangeFill(input) {
+  if (!input) return;
+  const min = Number(input.min || 0);
+  const max = Number(input.max || 100);
+  const val = Number(input.value || 0);
+  const pct = max > min ? Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100)) : 0;
+  input.style.setProperty("--range-pct", pct.toFixed(1) + "%");
+}
+
+function showToast(msg, durationMs = 2800) {
   const el = $("toast");
   el.textContent = msg;
   el.classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), durationMs);
 }
 
 function fmtTime(ms) {
@@ -48,7 +72,13 @@ async function api(path, options = {}) {
   });
   let data = null;
   try { data = await res.json(); } catch {}
-  if (!res.ok) throw new Error(data?.error || "Request failed (" + res.status + ")");
+  if (!res.ok) {
+    const err = new Error(data?.error || "Request failed (" + res.status + ")");
+    err.status = res.status;
+    err.code = data?.code || null;
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -103,6 +133,7 @@ function renderKaraoke(st) {
     enabled.checked = Boolean(k.enabled);
     const level = Number.isFinite(Number(k.vocal_level)) ? Number(k.vocal_level) : 100;
     vocals.value = String(level);
+    syncRangeFill(vocals);
     vocalsVal.textContent = level + "%";
   }
 
@@ -254,10 +285,12 @@ function updateProgressUI() {
   const slider = $("progress-slider");
   if (dur > 0) {
     slider.value = String(Math.round((pos / dur) * 1000));
+    syncRangeFill(slider);
     $("time-elapsed").textContent = fmtTime(pos);
     $("time-duration").textContent = fmtTime(dur);
   } else {
     slider.value = "0";
+    syncRangeFill(slider);
     $("time-elapsed").textContent = np.state === "play" ? "LIVE" : "0:00";
     $("time-duration").textContent = "--:--";
   }
@@ -267,20 +300,49 @@ function renderPresets(st) {
   const activeCount = (st.outputs || []).filter((o) => o.selected).length;
   $("active-count").textContent = activeCount + " of " + (st.outputs || []).length + " active";
 
+  const editBtn = $("edit-presets-btn");
+  if (editBtn) {
+    editBtn.textContent = presetsEditMode ? "Done" : "Edit";
+    editBtn.classList.toggle("hidden", !(st.presets && st.presets.length));
+  }
+
   const container = $("presets-grid");
   container.innerHTML = "";
-  for (const p of st.presets || []) {
+  const presets = st.presets || [];
+  if (presets.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.style.gridColumn = "1 / -1";
+    empty.textContent = "No presets yet. Click + New to save a speaker group.";
+    container.appendChild(empty);
+    return;
+  }
+
+  for (const p of presets) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "preset-pill" + (st.activePreset === p.id ? " active" : "");
-    btn.innerHTML = "<span>" + p.label + '</span><span class="preset-dot"></span>';
+    btn.className =
+      "preset-pill" +
+      (st.activePreset === p.id ? " active" : "") +
+      (presetsEditMode ? " editing" : "");
+    btn.innerHTML =
+      "<span>" +
+      escapeHtml(p.label) +
+      "</span>" +
+      (presetsEditMode
+        ? '<span class="preset-edit-tag">Edit</span>'
+        : '<span class="preset-dot"></span>');
     btn.addEventListener("click", async () => {
+      if (presetsEditMode) {
+        openPresetModal(p);
+        return;
+      }
       try {
         const res = await api("/api/presets/" + encodeURIComponent(p.id), { method: "POST" });
         if (res.state) renderState(res.state);
         showToast("Preset: " + p.label);
       } catch (err) {
-        showToast(err.message);
+        showToast(err.message, 4600);
       }
     });
     container.appendChild(btn);
@@ -290,7 +352,9 @@ function renderPresets(st) {
 function renderMasterVolume(st) {
   if (draggingKey === "master-vol") return;
   const vol = st.player?.volume ?? 0;
-  $("master-vol-slider").value = String(vol);
+  const slider = $("master-vol-slider");
+  slider.value = String(vol);
+  syncRangeFill(slider);
   $("master-vol-val").textContent = vol + "%";
 }
 
@@ -298,66 +362,194 @@ function renderSpeakers(st) {
   const list = $("speakers-list");
   const outputs = st.outputs || [];
 
-  // Re-render only if structure changed or no speaker slider is being dragged
+  // Do not wipe DOM while dragging a slider, toggling a speaker, or entering a PIN.
   if (draggingKey && draggingKey.startsWith("spk-")) return;
+  if (pendingOutputIds.size > 0) return;
+  if (pairingOutputId && list.querySelector(".pair-pin-input")) return;
 
   list.innerHTML = "";
+  if (outputs.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = "No speakers discovered yet. Check OwnTone and Local Network access.";
+    list.appendChild(empty);
+    return;
+  }
+
   for (const o of outputs) {
+    const idStr = String(o.id);
     const card = document.createElement("div");
     card.className = "speaker-card" + (o.selected ? " selected" : "");
 
     const proto = o.type + (o.format ? " · " + String(o.format).toUpperCase() : "");
+    const needsPair = Boolean(o.needs_auth_key || o.requires_auth);
+    const isPairing = pairingOutputId === idStr;
+    const errMsg = speakerErrors.get(idStr) || null;
+    const isBusy = pendingOutputIds.has(idStr);
+
     card.innerHTML = `
       <div class="speaker-top">
         <div>
-          <div class="speaker-name">${o.name}</div>
+          <div class="speaker-name">${escapeHtml(o.name)}</div>
           <div class="speaker-badges">
-            <span class="badge">${proto}</span>
-            <span class="badge offset mono">${fmtOffset(o.offset_ms)}</span>
+            <span class="badge">${escapeHtml(proto)}</span>
+            <span class="badge offset mono">${escapeHtml(fmtOffset(o.offset_ms))}</span>
+            ${needsPair ? '<span class="badge warn">Needs Pairing</span>' : ""}
           </div>
         </div>
-        <label class="switch" aria-label="Toggle ${o.name}">
-          <input type="checkbox" ${o.selected ? "checked" : ""} />
-          <span class="switch-track"></span>
-        </label>
+        <div class="speaker-actions">
+          ${needsPair ? '<button type="button" class="pair-trigger-btn">Pair</button>' : ""}
+          <button
+            type="button"
+            role="switch"
+            aria-checked="${o.selected ? "true" : "false"}"
+            aria-label="Toggle ${escapeHtml(o.name)}"
+            class="speaker-switch"
+            ${isBusy ? "disabled" : ""}
+          >
+            <span class="speaker-switch-rail" aria-hidden="true">
+              <span class="speaker-switch-thumb"></span>
+            </span>
+            <span class="speaker-switch-label">${o.selected ? "On" : "Off"}</span>
+          </button>
+        </div>
       </div>
       <div class="speaker-vol-row">
-        <input class="range spk-range" type="range" min="0" max="100" value="${o.volume ?? 0}" aria-label="${o.name} volume" />
+        <input class="range spk-range" type="range" min="0" max="100" value="${o.volume ?? 0}" aria-label="${escapeHtml(o.name)} volume" />
         <span class="mono speaker-vol-val">${o.volume ?? 0}%</span>
       </div>
+      ${isPairing ? `
+        <div class="speaker-pair-row">
+          <div class="speaker-pair-copy">Enter the pairing PIN shown on ${escapeHtml(o.name)}:</div>
+          <div class="speaker-pair-controls">
+            <input type="text" inputmode="numeric" maxlength="8" autocomplete="one-time-code" class="pair-pin-input" placeholder="PIN (e.g. 1234)" aria-label="AirPlay pairing PIN" />
+            <button type="button" class="primary-btn pair-submit-btn">Pair &amp; On</button>
+            <button type="button" class="pill-btn pair-cancel-btn">Cancel</button>
+          </div>
+        </div>
+      ` : ""}
+      ${errMsg ? `
+        <div class="speaker-error-banner" role="alert">
+          <span>${escapeHtml(errMsg)}</span>
+          <button type="button" class="speaker-error-dismiss" aria-label="Dismiss error">&times;</button>
+        </div>
+      ` : ""}
     `;
 
-    const toggle = card.querySelector('input[type="checkbox"]');
-    toggle.addEventListener("change", async () => {
+    const switchBtn = card.querySelector(".speaker-switch");
+    switchBtn.addEventListener("click", async () => {
+      const targetSelected = !o.selected;
+      pendingOutputIds.add(idStr);
+      speakerErrors.delete(idStr);
+      switchBtn.disabled = true;
+      switchBtn.setAttribute("aria-checked", targetSelected ? "true" : "false");
+      switchBtn.querySelector(".speaker-switch-label").textContent = targetSelected ? "On" : "Off";
       try {
-        const res = await api("/api/outputs/" + encodeURIComponent(o.id), {
+        const res = await api("/api/outputs/" + encodeURIComponent(idStr), {
           method: "PUT",
-          body: JSON.stringify({ selected: toggle.checked }),
+          body: JSON.stringify({ selected: targetSelected }),
         });
+        pendingOutputIds.delete(idStr);
+        if (pairingOutputId === idStr && targetSelected) pairingOutputId = null;
         if (res.state) renderState(res.state);
       } catch (err) {
-        toggle.checked = !toggle.checked;
-        showToast(err.message);
+        pendingOutputIds.delete(idStr);
+        speakerErrors.set(idStr, err.message);
+        if (err.code === "needs_pairing") {
+          pairingOutputId = idStr;
+        }
+        if (err.data?.state) {
+          renderState(err.data.state);
+        } else if (currentState) {
+          renderSpeakers(currentState);
+        }
+        showToast(err.message, 5000);
       }
     });
 
+    const pairTrigger = card.querySelector(".pair-trigger-btn");
+    if (pairTrigger) {
+      pairTrigger.addEventListener("click", () => {
+        pairingOutputId = pairingOutputId === idStr ? null : idStr;
+        renderSpeakers(currentState || st);
+        const pinInput = list.querySelector(".pair-pin-input");
+        if (pinInput) pinInput.focus();
+      });
+    }
+
+    const pairCancel = card.querySelector(".pair-cancel-btn");
+    if (pairCancel) {
+      pairCancel.addEventListener("click", () => {
+        pairingOutputId = null;
+        renderSpeakers(currentState || st);
+      });
+    }
+
+    const pairSubmit = card.querySelector(".pair-submit-btn");
+    const pinInput = card.querySelector(".pair-pin-input");
+    if (pairSubmit && pinInput) {
+      const submitPin = async () => {
+        const pin = pinInput.value.trim();
+        if (!pin) {
+          showToast("Enter the PIN shown on " + o.name, 3200);
+          pinInput.focus();
+          return;
+        }
+        pairSubmit.disabled = true;
+        pairSubmit.textContent = "Pairing...";
+        speakerErrors.delete(idStr);
+        try {
+          const res = await api("/api/outputs/" + encodeURIComponent(idStr), {
+            method: "PUT",
+            body: JSON.stringify({ pin, select: true }),
+          });
+          pairingOutputId = null;
+          if (res.state) renderState(res.state);
+          showToast("Paired " + o.name);
+        } catch (err) {
+          pairSubmit.disabled = false;
+          pairSubmit.textContent = "Pair & On";
+          speakerErrors.set(idStr, err.message);
+          if (err.data?.state) currentState = err.data.state;
+          showToast(err.message, 5000);
+        }
+      };
+      pairSubmit.addEventListener("click", submitPin);
+      pinInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          submitPin();
+        }
+      });
+    }
+
+    const dismissErr = card.querySelector(".speaker-error-dismiss");
+    if (dismissErr) {
+      dismissErr.addEventListener("click", () => {
+        speakerErrors.delete(idStr);
+        renderSpeakers(currentState || st);
+      });
+    }
+
     const slider = card.querySelector(".spk-range");
+    syncRangeFill(slider);
     const valEl = card.querySelector(".speaker-vol-val");
     const pushVol = debounce(async (v) => {
       try {
-        await api("/api/outputs/" + encodeURIComponent(o.id), {
+        await api("/api/outputs/" + encodeURIComponent(idStr), {
           method: "PUT",
           body: JSON.stringify({ volume: v }),
         });
       } catch (err) {
-        showToast(err.message);
+        showToast(err.message, 4200);
       }
     }, 60);
 
-    slider.addEventListener("pointerdown", () => { draggingKey = "spk-" + o.id; });
+    slider.addEventListener("pointerdown", () => { draggingKey = "spk-" + idStr; });
     slider.addEventListener("pointerup", () => { draggingKey = null; });
     slider.addEventListener("pointercancel", () => { draggingKey = null; });
     slider.addEventListener("input", () => {
+      syncRangeFill(slider);
       valEl.textContent = slider.value + "%";
       pushVol(Number(slider.value));
     });
@@ -412,6 +604,7 @@ function renderOffsets(st) {
 
     const valEl = item.querySelector(".offset-val");
     const slider = item.querySelector(".off-range");
+    syncRangeFill(slider);
 
     const saveOffset = async (val) => {
       valEl.textContent = fmtOffset(val);
@@ -431,6 +624,7 @@ function renderOffsets(st) {
     slider.addEventListener("pointerup", () => { draggingKey = null; });
     slider.addEventListener("pointercancel", () => { draggingKey = null; });
     slider.addEventListener("input", () => {
+      syncRangeFill(slider);
       valEl.textContent = fmtOffset(slider.value);
       saveOffsetDebounced(Number(slider.value));
     });
@@ -527,6 +721,7 @@ $("master-vol-slider").addEventListener("pointerup", () => { draggingKey = null;
 $("master-vol-slider").addEventListener("pointercancel", () => { draggingKey = null; });
 $("master-vol-slider").addEventListener("input", (e) => {
   const v = Number(e.target.value);
+  syncRangeFill(e.target);
   $("master-vol-val").textContent = v + "%";
   pushMasterVol(v);
 });
@@ -748,6 +943,12 @@ window.addEventListener("resize", () => {
 // Settings & System drawer
 const openDrawer = () => {
   $("diag-drawer").classList.remove("hidden");
+  const devInput = $("device-name-input");
+  if (devInput && document.activeElement !== devInput) {
+    devInput.value = currentState?.spotify?.device_name || "";
+  }
+  const devStatus = $("device-name-status");
+  if (devStatus) { devStatus.textContent = ""; devStatus.classList.add("hidden"); }
   if (currentState) renderOffsets(currentState);
   loadHealth();
 };
@@ -757,6 +958,7 @@ $("open-sync-inline").addEventListener("click", openDrawer);
 $("close-diag-drawer").addEventListener("click", closeDrawer);
 $("diag-drawer").addEventListener("click", (e) => {
   if (e.target === $("diag-drawer")) closeDrawer();
+    closePresetModal();
 });
 $("refresh-health-btn").addEventListener("click", loadHealth);
 
@@ -790,6 +992,202 @@ window.addEventListener("keydown", (e) => {
   } else if (e.code === "Space" && e.target === document.body) {
     e.preventDefault();
     $("btn-play").click();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Preset Editor Modal (Create / Edit / Delete)
+// ---------------------------------------------------------------------------
+function renderPresetSpeakerChecklist(selectedNames) {
+  const list = $("preset-speakers-list");
+  list.innerHTML = "";
+  const outputs = currentState?.outputs || [];
+  const selectedSet = new Set(
+    (selectedNames || []).includes("*")
+      ? outputs.map((o) => String(o.name).toLowerCase())
+      : (selectedNames || []).map((n) => String(n).toLowerCase())
+  );
+
+  const seen = new Set();
+  const entries = [];
+  for (const o of outputs) {
+    seen.add(String(o.name).toLowerCase());
+    entries.push({ name: o.name, meta: o.type || "Speaker", checked: selectedSet.has(String(o.name).toLowerCase()) });
+  }
+  for (const raw of selectedNames || []) {
+    if (raw === "*") continue;
+    const key = String(raw).toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      entries.push({ name: raw, meta: "Offline", checked: true });
+    }
+  }
+
+  if (entries.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = "No speakers discovered yet.";
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const entry of entries) {
+    const row = document.createElement("label");
+    row.className = "preset-speaker-option";
+    row.innerHTML = `
+      <span class="preset-speaker-left">
+        <input type="checkbox" value="${escapeHtml(entry.name)}" ${entry.checked ? "checked" : ""} />
+        <span>${escapeHtml(entry.name)}</span>
+      </span>
+      <span class="badge">${escapeHtml(entry.meta)}</span>
+    `;
+    list.appendChild(row);
+  }
+}
+
+function openPresetModal(preset = null) {
+  editingPresetId = preset ? preset.id : null;
+  deleteConfirmPresetId = null;
+  $("preset-modal-title").textContent = preset ? "Edit Preset" : "New Preset";
+  $("preset-name-input").value = preset ? preset.label : "";
+  $("preset-save-btn").textContent = preset ? "Save Changes" : "Save Preset";
+  const delBtn = $("preset-delete-btn");
+  delBtn.textContent = "Delete";
+  delBtn.classList.toggle("hidden", !preset);
+  $("preset-form-error").classList.add("hidden");
+  $("preset-form-error").textContent = "";
+
+  const initialNames = preset
+    ? (preset.output_names || [])
+    : (currentState?.outputs || []).filter((o) => o.selected).map((o) => o.name);
+  renderPresetSpeakerChecklist(initialNames);
+  $("preset-modal").classList.remove("hidden");
+  $("preset-name-input").focus();
+}
+
+function closePresetModal() {
+  $("preset-modal").classList.add("hidden");
+  editingPresetId = null;
+  deleteConfirmPresetId = null;
+}
+
+$("new-preset-btn")?.addEventListener("click", () => openPresetModal(null));
+$("edit-presets-btn")?.addEventListener("click", () => {
+  presetsEditMode = !presetsEditMode;
+  if (currentState) renderPresets(currentState);
+});
+$("close-preset-modal")?.addEventListener("click", closePresetModal);
+$("preset-cancel-btn")?.addEventListener("click", closePresetModal);
+$("preset-modal")?.addEventListener("click", (e) => {
+  if (e.target === $("preset-modal")) closePresetModal();
+});
+
+$("preset-use-active-btn")?.addEventListener("click", () => {
+  const activeNames = (currentState?.outputs || []).filter((o) => o.selected).map((o) => o.name);
+  renderPresetSpeakerChecklist(activeNames);
+});
+
+$("preset-select-all-btn")?.addEventListener("click", () => {
+  for (const cb of $("preset-speakers-list").querySelectorAll('input[type="checkbox"]')) {
+    cb.checked = true;
+  }
+});
+
+$("preset-delete-btn")?.addEventListener("click", async () => {
+  if (!editingPresetId) return;
+  const delBtn = $("preset-delete-btn");
+  if (deleteConfirmPresetId !== editingPresetId) {
+    deleteConfirmPresetId = editingPresetId;
+    delBtn.textContent = "Click again to delete";
+    return;
+  }
+  delBtn.disabled = true;
+  try {
+    const res = await api("/api/presets/" + encodeURIComponent(editingPresetId), { method: "DELETE" });
+    closePresetModal();
+    if (res.state) renderState(res.state);
+    showToast("Preset deleted");
+  } catch (err) {
+    $("preset-form-error").textContent = err.message;
+    $("preset-form-error").classList.remove("hidden");
+  } finally {
+    delBtn.disabled = false;
+  }
+});
+
+$("preset-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const errEl = $("preset-form-error");
+  errEl.classList.add("hidden");
+  const label = $("preset-name-input").value.trim();
+  const outputs = Array.from(
+    $("preset-speakers-list").querySelectorAll('input[type="checkbox"]:checked')
+  ).map((cb) => cb.value);
+
+  if (!label) {
+    errEl.textContent = "Enter a preset name.";
+    errEl.classList.remove("hidden");
+    return;
+  }
+  if (outputs.length === 0) {
+    errEl.textContent = "Select at least one speaker.";
+    errEl.classList.remove("hidden");
+    return;
+  }
+
+  const saveBtn = $("preset-save-btn");
+  saveBtn.disabled = true;
+  try {
+    const endpoint = editingPresetId
+      ? "/api/presets/" + encodeURIComponent(editingPresetId)
+      : "/api/presets";
+    const method = editingPresetId ? "PUT" : "POST";
+    const res = await api(endpoint, {
+      method,
+      body: JSON.stringify({ label, outputs }),
+    });
+    closePresetModal();
+    if (res.state) renderState(res.state);
+    showToast(editingPresetId ? "Updated preset: " + label : "Created preset: " + label);
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove("hidden");
+  } finally {
+    saveBtn.disabled = false;
+  }
+});
+
+
+$("device-name-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const input = $("device-name-input");
+  const btn = $("save-device-name-btn");
+  const statusEl = $("device-name-status");
+  const name = (input?.value || "").trim();
+  if (!name) {
+    if (statusEl) { statusEl.textContent = "Enter a device name."; statusEl.classList.remove("hidden"); }
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = "Saving...";
+  if (statusEl) { statusEl.textContent = ""; statusEl.classList.add("hidden"); }
+  try {
+    const res = await api("/api/settings/device-name", {
+      method: "PUT",
+      body: JSON.stringify({ device_name: name }),
+    });
+    if (res.state) renderState(res.state);
+    const msg = res.warning || (res.soloist_restarted
+      ? "Updated Spotify name to " + res.device_name + " and restarted Soloist."
+      : "Saved Spotify name: " + res.device_name);
+    if (statusEl) { statusEl.textContent = msg; statusEl.classList.remove("hidden"); }
+    showToast(msg, 4200);
+  } catch (err) {
+    if (statusEl) { statusEl.textContent = err.message; statusEl.classList.remove("hidden"); }
+    showToast(err.message, 4600);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Save";
   }
 });
 
