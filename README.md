@@ -69,7 +69,7 @@ Two interactive prompts:
 1. **Microphone permission** — macOS asks once so `blackhole-capture` can read the BlackHole loopback. Click Allow.
 2. **Soloist API key + Spotify Connect** — the installer opens Spotify's developer dashboard, runs `soloist setup-api-key`, then `soloist --pair` so you can tap **SyncRoom** in the Spotify app.
 
-When it finishes, open `http://localhost:8080` (or `http://<mac-lan-ip>:8080` from your phone) and optionally add it to the home screen as a PWA. Uninstall with `./uninstall.sh`.
+When it finishes, open `http://localhost:8080` (or `http://<mac-lan-ip>:8080` from your phone) and optionally add it to the home screen as a PWA. Uninstall with `./uninstall.sh`. It asks before stopping anything and removes only the files SyncRoom installed, keeping config, the OwnTone database and Soloist pairing unless you pass `--purge`. Other files under the install folder, such as source trees, media, notes, patches, backups and logs, are left alone.
 
 Useful flags: `--prefix <dir>` (default `$HOME/audio`), `--skip-owntone-build`, `--skip-soloist`, `--help`.
 
@@ -180,7 +180,8 @@ My results: the aux speaker was 6 ms behind the AirPlay 2 speakers, so offset_ms
 
 ~~~
 install.sh      One-command macOS installer (narrated steps, LaunchAgents, discovery)
-uninstall.sh    Matching uninstaller (bootout LaunchAgents; optional prefix delete)
+uninstall.sh    Matching uninstaller (asks first, then unloads LaunchAgents and
+                removes only the files SyncRoom installed)
 ui/             SyncRoom server entrypoint (server.mjs), lib/ modules, PWA assets,
                 config.example.json, and tests/
 macos/          blackhole-capture, coreaudio-id, blackhole-rate, blackhole-to-pipe.py,
