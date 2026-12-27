@@ -63,7 +63,7 @@ deliver silence. If the helper stops with an error, setup shows it.
   speaker discovery completes (before the UI starts). You can create, edit and delete
   presets directly in the **Room Presets** card.
 - **AirPlay self-receiver and PIN pairing:** SyncRoom hides this Mac's own AirPlay
-  receiver by default (use `This Mac (Local)` for local playback instead). If another
+  receiver by default (use `This Mac (Local)` for local playback instead). `This Mac (Local)` plays through the headphone/aux jack when something is plugged into it, and through the built-in speakers otherwise. After `brew upgrade`, run `syncroom setup --restart` so PulseAudio restarts with this choice. If another
   AirPlay speaker requires verification, SyncRoom shows an inline PIN pairing form on
   the speaker card.
 - **macOS Local Network permission:** During `syncroom setup`, after OwnTone starts and
