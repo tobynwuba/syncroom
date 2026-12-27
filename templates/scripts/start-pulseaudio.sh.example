@@ -1,21 +1,44 @@
 #!/bin/zsh
-# Start PulseAudio in the foreground for launchd, bound only to the Mac mini
-# headphone/aux jack. Auto-detect (module-coreaudio-detect) aborts on a nameless
+# Start PulseAudio in the foreground for launchd, bound to this Mac's local
+# output. Auto-detect (module-coreaudio-detect) aborts on a nameless
 # CoreAudio device, so we skip the default config (-n) and load one device.
 # CoreAudio object ids change across coreaudiod restarts/reboots, so resolve the
 # id from the stable UID every time.
+#
+# The local output is chosen by "coreaudio-id --local-output": the
+# headphone/aux jack when something is plugged into it (for example the aux
+# speaker on a Mac mini), otherwise the built-in speakers. It is never
+# BlackHole, which is the capture device. Set SYNCROOM_LOCAL_OUTPUT_UID in the
+# PulseAudio LaunchAgent to force a specific device UID.
+#
+# The choice is made each time PulseAudio starts. After plugging in or
+# unplugging the jack, restart it to pick again:
+#   launchctl kickstart -k gui/$(id -u)/com.$(id -un).pulseaudio
 set -u
 BIN=/Users/YOUR_USER/audio/owntone/bin
-AUX_UID=BuiltInHeadphoneOutputDevice
-AUX_ID=""
+LOCAL_UID=""
+LOCAL_ID=""
 for i in {1..30}; do
-  AUX_ID=$("$BIN/coreaudio-id" "$AUX_UID") && break
-  AUX_ID=""
+  LOCAL_UID=$("$BIN/coreaudio-id" --local-output 2>/dev/null | tail -n 1) || LOCAL_UID=""
+  # Older coreaudio-id builds do not know --local-output; keep the previous
+  # behaviour of using the headphone/aux jack in that case.
+  if [[ -z "$LOCAL_UID" ]] && "$BIN/coreaudio-id" BuiltInHeadphoneOutputDevice >/dev/null 2>&1; then
+    LOCAL_UID=BuiltInHeadphoneOutputDevice
+  fi
+  # Never play local output into BlackHole, the capture device.
+  if [[ "$LOCAL_UID" == *[Bb]lack[Hh]ole* ]]; then
+    echo "$(date '+%F %T') refusing local output $LOCAL_UID (BlackHole is the capture device)" >&2
+    LOCAL_UID=""
+  fi
+  if [[ -n "$LOCAL_UID" ]]; then
+    LOCAL_ID=$("$BIN/coreaudio-id" "$LOCAL_UID") || LOCAL_ID=""
+    [[ -n "$LOCAL_ID" ]] && break
+  fi
   sleep 2
 done
-if [[ -z "$AUX_ID" ]]; then
-  echo "$(date '+%F %T') aux device $AUX_UID not found; retrying via launchd" >&2
+if [[ -z "$LOCAL_ID" ]]; then
+  echo "$(date '+%F %T') no local output device found; retrying via launchd" >&2
   exit 1
 fi
-echo "$(date '+%F %T') starting PulseAudio, aux $AUX_UID object_id=$AUX_ID"
-exec /opt/homebrew/bin/pulseaudio -n --daemonize=no --exit-idle-time=-1 --log-target=stderr   --load="module-native-protocol-unix"   --load="module-coreaudio-device object_id=$AUX_ID record=0 playback=1"
+echo "$(date '+%F %T') starting PulseAudio, local output $LOCAL_UID object_id=$LOCAL_ID"
+exec /opt/homebrew/bin/pulseaudio -n --daemonize=no --exit-idle-time=-1 --log-target=stderr   --load="module-native-protocol-unix"   --load="module-coreaudio-device object_id=$LOCAL_ID record=0 playback=1"
