@@ -8,6 +8,9 @@ import {
   selectOwntoneSinkInput,
   isPulseOutputSelected,
   readingFromSinkInput,
+  parseStartBufferMs,
+  pulseOutputOffsetMs,
+  pulseBufferTargetMs,
   createAuxDriftTracker,
   createAuxDriftMonitor,
   round1,
@@ -148,120 +151,209 @@ section("isPulseOutputSelected");
 }
 
 // ---------------------------------------------------------------------------
-section("baseline lock and drift");
+section("target calculation");
 {
-  const t = createAuxDriftTracker();
-  const reading = (total) => ({
-    index: 7,
-    bufferMs: round1(total - 22.2),
-    sinkMs: 22.2,
-    totalMs: total,
-    corked: false,
-    sampleSpec: "s16le 2ch 44100Hz",
-    resampleMethod: "speex-float-1",
-  });
+  assert(parseStartBufferMs(null) === 2250, "missing owntone.conf gives default start_buffer_ms 2250");
+  assert(parseStartBufferMs("general {\n\tloglevel = \"info\"\n}\n") === 2250, "absent start_buffer_ms gives default 2250");
+  assert(parseStartBufferMs("general {\n#\tstart_buffer_ms = 1000\n}\n") === 2250, "commented start_buffer_ms is ignored");
+  assert(parseStartBufferMs("general {\n\tstart_buffer_ms = 2000\n}\n") === 2000, "reads configured start_buffer_ms");
+  assert(parseStartBufferMs("audio {\n\tstart_buffer_ms = 1234\n}\n") === 2250, "start_buffer_ms outside general is ignored");
+
+  assert(pulseOutputOffsetMs([{ type: "AirPlay 2", offset_ms: 0 }, { type: "Pulseaudio", offset_ms: -6 }]) === -6, "reads PulseAudio offset_ms from outputs");
+  assert(pulseOutputOffsetMs([{ type: "AirPlay 2", offset_ms: 3 }]) === 0, "offset is 0 when there is no PulseAudio output");
+  assert(pulseOutputOffsetMs(undefined) === 0, "offset is 0 when outputs are missing");
+
+  assert(pulseBufferTargetMs(2250, -6) === 2244, "buffer target = 2250 - 6 = 2244 (matches the servo)");
+  assert(pulseBufferTargetMs(2250, -3000) === 2250, "offset that would make the delay negative is ignored, as in pulse.c");
+  assert(pulseBufferTargetMs(null, -6) === null, "invalid start buffer gives null target");
+}
+
+const reading = (total, sink = 14.6) => ({
+  index: 7,
+  bufferMs: round1(total - sink),
+  sinkMs: sink,
+  totalMs: total,
+  corked: false,
+  sampleSpec: "s16le 2ch 44100Hz",
+  resampleMethod: "speex-float-1",
+});
+
+// ---------------------------------------------------------------------------
+section("servo target reference");
+{
+  const t = createAuxDriftTracker({ bufferTargetMs: 2244 });
   let now = 1_000_000;
 
-  let logs = t.observe(reading(1980.0), now);
-  assert(logs.length === 0 && t.snapshot().baselineMs === null, "first settled-pending reading does not lock the baseline");
-  assert(t.snapshot().active === true, "tracker is active while observing playback");
+  // Buffer still refilling after a restart: 2219.4 was the old false baseline.
+  let logs = t.observe(reading(2219.4), now);
+  assert(logs.length === 0 && t.snapshot().settling === true, "first reading after start is settling and logs nothing");
+  assert(t.snapshot().baselineMs === 2258.6, "reference is buffer target + sink latency (2244 + 14.6 = 2258.6): " + t.snapshot().baselineMs);
 
   now += 10000;
-  logs = t.observe(reading(1994.2), now);
-  assert(t.snapshot().baselineMs === 1994.2, "baseline locks on the next reading after settling");
-  assert(logs.length === 1 && logs[0].startsWith("[AuxDrift] Baseline set: total=1994.2ms"), "logs baseline once: " + logs[0]);
-  assert(logs[0].includes("buffer=1972.0ms") && logs[0].includes("sink=22.2ms") && logs[0].includes("spec=s16le 2ch 44100Hz") && logs[0].includes("resample=speex-float-1"), "baseline log includes buffer, sink, spec and resample");
-  assert(t.snapshot().driftMs === 0 && t.snapshot().drifted === false, "drift is 0 right after baseline");
-
+  t.observe(reading(2256.3), now);
   now += 10000;
-  logs = t.observe(reading(1998.0), now);
-  assert(logs.length === 0, "healthy reading within 60 s is not logged");
-  assert(t.snapshot().driftMs === 3.8 && t.snapshot().drifted === false, "small drift stays healthy");
+  logs = t.observe(reading(2253.1), now);
+  assert(logs.length === 0 && t.snapshot().drifted === false, "no warning while settling");
 
-  now += 50000;
-  logs = t.observe(reading(1990.0), now);
-  assert(logs.length === 1 && logs[0] === "[AuxDrift] total=1990.0ms drift=-4.2ms (buffer=1967.8ms, sink=22.2ms)", "healthy log once every 60 s: " + logs[0]);
+  for (const v of [2254.2, 2263.4, 2252.9, 2253.8, 2259.7]) {
+    now += 10000;
+    logs = t.observe(reading(v), now);
+    assert(!logs.some((l) => l.includes("WARN")), "on-target reading " + v + " does not warn");
+  }
+  assert(t.snapshot().settling === false, "settling ends after the settle period");
 
+  // Old behaviour compared against 2244.0 and warned on readings near 2260.
   now += 10000;
-  logs = t.observe(reading(2009.2), now);
-  assert(t.snapshot().driftMs === 15 && t.snapshot().drifted === true, "+15.0 ms is drifted (threshold >= 15)");
-  assert(logs.length === 1 && logs[0].startsWith("[AuxDrift] WARN drift=+15.0ms"), "WARN logged immediately at threshold: " + logs[0]);
-  assert(logs[0].includes("total=2009.2ms vs baseline=1994.2ms"), "WARN log compares total with baseline");
-
-  now += 10000;
-  logs = t.observe(reading(1974.2), now);
-  assert(t.snapshot().driftMs === -20 && t.snapshot().drifted === true, "-20.0 ms is drifted");
-  assert(logs.length === 1 && logs[0].startsWith("[AuxDrift] WARN drift=-20.0ms"), "WARN logged on every tick while drifted: " + logs[0]);
-
-  now += 10000;
-  logs = t.observe(reading(2009.1), now);
-  assert(t.snapshot().driftMs === 14.9 && t.snapshot().drifted === false, "+14.9 ms is not drifted");
+  logs = t.observe(reading(2262.0), now);
+  assert(t.snapshot().drifted === false && !logs.some((l) => l.includes("WARN")), "2262.0 ms is on target, not +18 ms of drift");
+  assert(Math.abs(t.snapshot().driftMs) < 5, "drift is small near the servo target: " + t.snapshot().driftMs);
 
   const s = t.snapshot();
-  const keys = ["active", "totalMs", "bufferMs", "sinkMs", "baselineMs", "driftMs", "drifted", "sampleSpec", "resampleMethod", "updatedAt"];
+  const keys = ["active", "totalMs", "bufferMs", "sinkMs", "baselineMs", "bufferTargetMs", "medianMs", "driftMs", "drifted", "settling", "sampleSpec", "resampleMethod", "updatedAt"];
   assert(keys.every((k) => k in s), "snapshot exposes all auxDrift fields");
+}
+
+// ---------------------------------------------------------------------------
+section("sink latency changes move the reference too");
+{
+  const t = createAuxDriftTracker({ bufferTargetMs: 2244, settleMs: 0 });
+  let now = 2_000_000;
+  for (let i = 0; i < 3; i++) {
+    t.observe(reading(2257.4, 13.4), now);
+    now += 10000;
+  }
+  assert(t.snapshot().baselineMs === 2257.4 && t.snapshot().driftMs === 0, "reference follows sink latency 13.4 (2244 + 13.4)");
+}
+
+// ---------------------------------------------------------------------------
+section("single pactl dips are ignored, sustained drift warns");
+{
+  const t = createAuxDriftTracker({ bufferTargetMs: 2244, settleMs: 0 });
+  let now = 3_000_000;
+  for (let i = 0; i < 3; i++) {
+    t.observe(reading(2257.0), now);
+    now += 10000;
+  }
+  let logs = t.observe(reading(1998.0), now); // isolated dip seen at 20:14 GMT
+  assert(t.snapshot().drifted === false && !logs.some((l) => l.includes("WARN")), "single 1998 ms dip does not warn");
+  now += 10000;
+  logs = t.observe(reading(2250.4), now);
+  assert(t.snapshot().drifted === false, "reading after the dip stays healthy");
+
+  // 19:31 GMT jump: 2321.2, 2289.7, 2271.1
+  now += 10000;
+  t.observe(reading(2321.2), now);
+  now += 10000;
+  logs = t.observe(reading(2289.7), now);
+  assert(t.snapshot().drifted === true, "sustained jump is detected");
+  assert(logs.some((l) => l.startsWith("[AuxDrift] WARN drift=") && l.includes("vs target=")), "WARN compares against the target: " + logs[0]);
+
+  const recoveryLogs = [];
+  for (const v of [2271.1, 2256.0, 2255.0]) {
+    now += 10000;
+    logs = t.observe(reading(v), now);
+    recoveryLogs.push(...logs);
+  }
+  assert(t.snapshot().drifted === false, "back on target after recovery");
+  assert(recoveryLogs.filter((l) => l.startsWith("[AuxDrift] recovered")).length === 1, "recovery is logged once: " + recoveryLogs.join(" | "));
+
+  // Sustained low offset (for example a speaker added mid-stream) must warn.
+  let warned = false;
+  for (let i = 0; i < 4; i++) {
+    now += 10000;
+    logs = t.observe(reading(2210.0), now);
+    if (logs.some((l) => l.startsWith("[AuxDrift] WARN drift=-"))) warned = true;
+  }
+  assert(warned && t.snapshot().drifted === true, "sustained -48 ms offset warns");
+}
+
+// ---------------------------------------------------------------------------
+section("threshold");
+{
+  const t = createAuxDriftTracker({ bufferTargetMs: 2244, settleMs: 0, healthyLogMs: 1e12 });
+  let now = 4_000_000;
+  for (let i = 0; i < 3; i++) {
+    t.observe(reading(2258.6 + 19.9), now);
+    now += 10000;
+  }
+  assert(t.snapshot().drifted === false, "+19.9 ms is not drifted (threshold 20)");
+  for (let i = 0; i < 3; i++) {
+    t.observe(reading(2258.6 + 20), now);
+    now += 10000;
+  }
+  assert(t.snapshot().drifted === true, "+20.0 ms is drifted (threshold >= 20)");
 }
 
 // ---------------------------------------------------------------------------
 section("missing and corked sink-inputs");
 {
-  const t = createAuxDriftTracker();
+  const t = createAuxDriftTracker({ bufferTargetMs: 2244, settleMs: 0 });
   let now = 5_000_000;
-  const ok = { index: 7, bufferMs: 1972, sinkMs: 22.2, totalMs: 1994.2, corked: false, sampleSpec: "s16le 2ch 44100Hz", resampleMethod: "speex-float-1" };
+  const ok = reading(2258.6);
 
   let logs = t.observe(null, now);
-  assert(logs.length === 0 && t.snapshot().baselineMs === null && t.snapshot().totalMs === null, "missing sink-input does not lock baseline");
+  assert(logs.length === 0 && t.snapshot().totalMs === null, "missing sink-input logs nothing");
 
   now += 10000;
   logs = t.observe({ ...ok, corked: true }, now);
-  assert(logs.length === 0 && t.snapshot().baselineMs === null, "corked sink-input does not lock baseline");
+  assert(logs.length === 0 && t.snapshot().driftMs === null, "corked sink-input does not compute drift");
 
   now += 10000;
   logs = t.observe({ ...ok, totalMs: 0, bufferMs: 0, sinkMs: 0 }, now);
-  assert(logs.length === 0 && t.snapshot().baselineMs === null, "zero total latency does not lock baseline");
+  assert(logs.length === 0 && t.snapshot().driftMs === null, "zero total latency does not compute drift");
 
-  now += 10000;
-  t.observe(ok, now); // settle reading
-  now += 10000;
-  logs = t.observe(ok, now);
-  assert(t.snapshot().baselineMs === 1994.2, "baseline locks after usable readings resume");
+  for (let i = 0; i < 3; i++) {
+    now += 10000;
+    t.observe(ok, now);
+  }
+  assert(t.snapshot().driftMs === 0, "drift computed after usable readings resume");
 
   now += 10000;
   logs = t.observe({ ...ok, corked: true, totalMs: 1500 }, now);
-  assert(t.snapshot().baselineMs === 1994.2 && t.snapshot().driftMs === null && t.snapshot().drifted === false, "corked reading keeps baseline and reports no drift");
+  assert(t.snapshot().driftMs === null && t.snapshot().drifted === false, "corked reading reports no drift");
   assert(logs.length === 0, "corked reading logs nothing");
-
-  now += 10000;
-  t.observe(null, now);
-  assert(t.snapshot().baselineMs === 1994.2, "missing sink-input while still playing keeps baseline");
 }
 
 // ---------------------------------------------------------------------------
 section("reset on stop, deselect and resync");
 {
   const mk = () => {
-    const t = createAuxDriftTracker();
-    const ok = { index: 7, bufferMs: 1972, sinkMs: 22.2, totalMs: 1994.2, corked: false, sampleSpec: "x", resampleMethod: "y" };
-    t.observe(ok, 1000);
-    t.observe(ok, 11000);
+    const t = createAuxDriftTracker({ bufferTargetMs: 2244 });
+    for (let i = 0; i < 3; i++) t.observe(reading(2258.6), 1000 + i * 10000);
     return t;
   };
   let t = mk();
-  assert(t.snapshot().baselineMs === 1994.2, "baseline established before reset checks");
-  t.deactivate("playback not playing", 20000);
-  assert(t.snapshot().baselineMs === null && t.snapshot().active === false && t.snapshot().driftMs === null, "stop resets baseline and marks inactive");
+  assert(t.snapshot().medianMs === 2258.6, "median established before reset checks");
+  t.deactivate("playback not playing", 40000);
+  assert(t.snapshot().medianMs === null && t.snapshot().active === false && t.snapshot().driftMs === null, "stop resets state and marks inactive");
 
   t = mk();
-  t.deactivate("aux deselected", 20000);
-  assert(t.snapshot().baselineMs === null && t.snapshot().active === false, "aux deselect resets baseline");
+  t.deactivate("aux deselected", 40000);
+  assert(t.snapshot().active === false && t.snapshot().medianMs === null, "aux deselect resets state");
 
   t = mk();
-  t.noteResync();
-  assert(t.snapshot().baselineMs === null && t.snapshot().driftMs === null, "resync clears baseline");
-  const ok2 = { index: 7, bufferMs: 1970, sinkMs: 22.2, totalMs: 1992.2, corked: false, sampleSpec: "x", resampleMethod: "y" };
-  t.observe(ok2, 30000);
-  const logs = t.observe(ok2, 40000);
-  assert(t.snapshot().baselineMs === 1992.2 && logs.some((l) => l.includes("Baseline set")), "baseline re-locks after resync once playback settles");
+  t.noteResync(100000);
+  assert(t.snapshot().medianMs === null && t.snapshot().driftMs === null, "resync clears the median window");
+  // Buffer refilling after resync: low readings must not warn during settling.
+  let warned = false;
+  for (let i = 0; i < 4; i++) {
+    const logs = t.observe(reading(2219.0), 100000 + i * 10000);
+    if (logs.some((l) => l.includes("WARN"))) warned = true;
+  }
+  assert(!warned, "refill after resync does not warn during settling");
+  const logs = t.observe(reading(2219.0), 100000 + 70000);
+  assert(logs.some((l) => l.includes("WARN")), "still off target after settling warns");
+}
+
+// ---------------------------------------------------------------------------
+section("legacy baseline fallback without a target");
+{
+  const t = createAuxDriftTracker({ settleMs: 0 });
+  let now = 6_000_000;
+  t.observe(reading(1994.2, 22.2), now);
+  now += 10000;
+  t.observe(reading(1994.2, 22.2), now);
+  assert(t.snapshot().baselineMs === 1994.2, "without a target the baseline locks from a reading");
 }
 
 // ---------------------------------------------------------------------------
@@ -271,7 +363,7 @@ section("monitor gating and pactl failures");
     owntone: {
       player: { state: "stop" },
       outputs: [
-        { name: "Mac mini aux", type: "Pulseaudio", selected: true },
+        { name: "Mac mini aux", type: "Pulseaudio", selected: true, offset_ms: -6 },
         { name: "LSX II-0442b6", type: "AirPlay 2", selected: true },
       ],
     },
@@ -288,6 +380,8 @@ section("monitor gating and pactl failures");
       return text;
     },
     now: () => clock,
+    tracker: createAuxDriftTracker({ bufferTargetMs: 2244, settleMs: 0 }),
+    getBufferTargetMs: () => pulseBufferTargetMs(2250, pulseOutputOffsetMs(state.owntone.outputs)),
   });
 
   await m.tick();
@@ -299,32 +393,30 @@ section("monitor gating and pactl failures");
   assert(calls === 0, "does not call pactl when the PulseAudio output is deselected");
 
   state.owntone.outputs[0].selected = true;
-  await m.tick();
-  clock += 10000;
-  await m.tick();
-  assert(calls === 2, "calls pactl while playing with aux selected");
-  assert(m.snapshot().baselineMs === 1994.2 && m.snapshot().active === true, "monitor locks baseline from pactl output");
-  assert(logs.some((l) => l.startsWith("[AuxDrift] Baseline set")), "monitor logs baseline");
+  // OWNTONE_BLOCK: buffer 1972.013 + sink 22.150 = 1994.163 -> far below target.
+  for (let i = 0; i < 3; i++) {
+    await m.tick();
+    clock += 10000;
+  }
+  assert(calls === 3, "calls pactl while playing with aux selected");
+  assert(m.snapshot().bufferTargetMs === 2244, "monitor uses buffer target 2250 - 6 = 2244");
+  assert(m.snapshot().baselineMs === 2266.2, "monitor reference = 2244 + sink 22.2: " + m.snapshot().baselineMs);
+  assert(m.snapshot().active === true, "monitor is active while playing");
+  assert(logs.some((l) => l.startsWith("[AuxDrift] WARN drift=")), "monitor warns when far from target");
 
   text = null; // pactl missing or failed
-  clock += 10000;
   await m.tick();
-  assert(m.snapshot().baselineMs === 1994.2, "pactl failure keeps baseline and does not throw");
+  clock += 10000;
+  assert(m.snapshot().baselineMs === 2266.2, "pactl failure keeps reference and does not throw");
   assert(logs.some((l) => l.includes("pactl unavailable")), "pactl failure is logged once");
 
   text = ""; // no sink-inputs
-  clock += 10000;
   await m.tick();
-  assert(m.snapshot().totalMs === null && m.snapshot().baselineMs === 1994.2, "no sink-inputs: total cleared, baseline kept");
-
-  text = owntoneWith({ buffer: 1992013 });
   clock += 10000;
-  await m.tick();
-  assert(m.snapshot().driftMs === 20 && m.snapshot().drifted === true, "drift computed from later pactl sample (+20 ms)");
-  assert(logs.some((l) => l.startsWith("[AuxDrift] WARN drift=+20.0ms")), "monitor logs WARN on drift");
+  assert(m.snapshot().totalMs === null && m.snapshot().baselineMs === 2266.2, "no sink-inputs: total cleared, reference kept");
 
   m.noteResync();
-  assert(m.snapshot().baselineMs === null, "monitor noteResync clears baseline");
+  assert(m.snapshot().medianMs === null, "monitor noteResync clears the median window");
 
   state.owntone.player.state = "pause";
   const before = calls;

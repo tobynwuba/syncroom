@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createIdleController } from "./lib/sync-health.mjs";
@@ -7,7 +8,14 @@ import { createSoloistClient, extractArtwork, pickSoloistCover } from "./lib/sol
 import { buildUnifiedState as buildUnifiedStateFrom } from "./lib/unified-state.mjs";
 import { createHttpServer } from "./lib/http-api.mjs";
 import { createKaraokeController } from "./lib/karaoke.mjs";
-import { createAuxDriftMonitor, AUX_DRIFT_POLL_MS } from "./lib/aux-drift.mjs";
+import {
+  createAuxDriftMonitor,
+  createAuxDriftTracker,
+  AUX_DRIFT_POLL_MS,
+  parseStartBufferMs,
+  pulseOutputOffsetMs,
+  pulseBufferTargetMs,
+} from "./lib/aux-drift.mjs";
 import {
   isLocalNetworkPrivacyError,
   probeAirPlayViaNc,
@@ -162,10 +170,37 @@ function broadcastState() {
   }
 }
 
+// Aux drift reference: the same buffer target OwnTone's pulse.c servo holds,
+// start_buffer_ms (owntone.conf, default 2250) + the PulseAudio output offset_ms.
+// owntone.conf sits next to the log: <prefix>/var/log/owntone.log -> <prefix>/etc/owntone.conf.
+const OWNTONE_CONF_PATH =
+  process.env.OWNTONE_CONF_PATH ||
+  path.join(path.dirname(OWNTONE_LOG_PATH), "..", "..", "etc", "owntone.conf");
+let owntoneConfCache = { mtimeMs: -1, startBufferMs: parseStartBufferMs(null) };
+function readStartBufferMs() {
+  try {
+    const st = fs.statSync(OWNTONE_CONF_PATH);
+    if (st.mtimeMs !== owntoneConfCache.mtimeMs) {
+      owntoneConfCache = {
+        mtimeMs: st.mtimeMs,
+        startBufferMs: parseStartBufferMs(fs.readFileSync(OWNTONE_CONF_PATH, "utf8")),
+      };
+    }
+  } catch {
+    owntoneConfCache = { mtimeMs: -1, startBufferMs: parseStartBufferMs(null) };
+  }
+  return owntoneConfCache.startBufferMs;
+}
+function auxBufferTargetMs() {
+  return pulseBufferTargetMs(readStartBufferMs(), pulseOutputOffsetMs(state.owntone?.outputs));
+}
+
 auxDriftMonitor = createAuxDriftMonitor({
   state,
   log,
   onChange: () => broadcastState(),
+  tracker: createAuxDriftTracker({ bufferTargetMs: auxBufferTargetMs() }),
+  getBufferTargetMs: auxBufferTargetMs,
 });
 
 const owntone = createOwntoneClient({
