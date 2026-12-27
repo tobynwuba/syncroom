@@ -603,6 +603,7 @@ cmd_uninstall() {
   info ""
   info "Homebrew packages were left installed. To remove them:"
   info "  brew uninstall syncroom syncroom-owntone"
+  info "  brew uninstall --cask blackhole-2ch"
 }
 
 [[ $# -ge 1 ]] || { usage; exit 1; }
