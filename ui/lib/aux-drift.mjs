@@ -5,22 +5,34 @@ import fs from "node:fs";
  * PulseAudio aux latency / drift logger.
  *
  * OwnTone's PulseAudio output (pulse.c) sizes its buffer once at stream open
- * (tlength = output buffer duration + offset_ms) and then feeds it open loop;
- * upstream still carries "TODO for Pulseaudio - Add real sync with AirPlay".
- * If the Mac mini's CoreAudio clock and OwnTone's playback clock diverge, the
- * real PulseAudio buffer depth moves away from its starting value and the aux
- * speaker drifts against the KEF without anything being logged.
+ * (tlength = output buffer duration + offset_ms). With the SyncRoom latency
+ * servo in Toby's OwnTone fork, pulse.c holds the queued audio at that tlength:
+ * every 2 s it measures the server-side buffer depth plus the sink latency
+ * (the same "Buffer Latency" + "Sink Latency" that "pactl list sink-inputs"
+ * reports) against target = tlength + sink latency.
  *
  * This monitor samples "pactl list sink-inputs" every 10 s while OwnTone is
- * playing and the PulseAudio output (Mac mini aux) is selected, records the
- * settled buffer + sink latency as a baseline, and logs how far the total has
- * moved since then.
+ * playing and the PulseAudio output (Mac mini aux) is selected, and compares
+ * the total with the same target the servo uses:
+ *
+ *   target = start_buffer_ms + pulseaudio offset_ms + current sink latency
+ *
+ * It used to lock a baseline from an early reading instead. That reading could
+ * land while the buffer was still refilling, or before the sink latency was
+ * accounted for, so the logger kept warning while the servo was on target.
+ *
+ * pactl readings are single snapshots and occasionally dip by 15 to 30 ms for
+ * one poll, so drift is judged on the median of the last 3 readings, and
+ * warnings are held back for a short settle period after playback starts or a
+ * resync while the buffer refills.
  */
 
 export const AUX_DRIFT_POLL_MS = 10000;
-export const AUX_DRIFT_THRESHOLD_MS = 15;
+export const AUX_DRIFT_THRESHOLD_MS = 20;
 export const AUX_DRIFT_HEALTHY_LOG_MS = 60000;
-export const AUX_DRIFT_SETTLE_READINGS = 1;
+export const AUX_DRIFT_MEDIAN_WINDOW = 3;
+export const AUX_DRIFT_SETTLE_MS = 60000;
+export const OWNTONE_DEFAULT_START_BUFFER_MS = 2250;
 export const PACTL_TIMEOUT_MS = 2000;
 export const PACTL_FALLBACK_PATH = "/opt/homebrew/bin/pactl";
 
@@ -142,6 +154,59 @@ export function readingFromSinkInput(si) {
   };
 }
 
+/**
+ * Read general.start_buffer_ms from an owntone.conf text.
+ * Returns the default (2250) when the option is absent, commented out or invalid.
+ */
+export function parseStartBufferMs(confText, fallback = OWNTONE_DEFAULT_START_BUFFER_MS) {
+  if (!confText || typeof confText !== "string") return fallback;
+  let section = null;
+  for (const raw of confText.split(/\r?\n/)) {
+    const line = raw.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    const sec = line.match(/^([A-Za-z_]+)\b[^{]*\{/);
+    if (sec) {
+      section = sec[1].toLowerCase();
+      continue;
+    }
+    if (/^\}/.test(line)) {
+      section = null;
+      continue;
+    }
+    const m = line.match(/^start_buffer_ms\s*=\s*(\d+)\s*$/);
+    if (m && (section === "general" || section === null)) {
+      const v = Number(m[1]);
+      if (Number.isFinite(v) && v > 0) return v;
+    }
+  }
+  return fallback;
+}
+
+/** offset_ms of the PulseAudio output from OwnTone's /api/outputs list, or 0. */
+export function pulseOutputOffsetMs(outputs) {
+  const pulse = (Array.isArray(outputs) ? outputs : []).find(
+    (o) => o && /^pulse\s*audio$/i.test(String(o.type || "").trim())
+  );
+  const v = pulse ? Number(pulse.offset_ms) : 0;
+  return Number.isFinite(v) ? v : 0;
+}
+
+/**
+ * Buffer (tlength) target in ms, mirroring pulse.c:
+ *   delay_ms = start_buffer_ms; if (delay_ms + offset_ms >= 0) delay_ms += offset_ms;
+ */
+export function pulseBufferTargetMs(startBufferMs, offsetMs) {
+  const start = Number(startBufferMs);
+  if (!Number.isFinite(start) || start <= 0) return null;
+  const offset = Number.isFinite(Number(offsetMs)) ? Number(offsetMs) : 0;
+  return start + offset >= 0 ? round1(start + offset) : round1(start);
+}
+
+function median(values) {
+  const s = [...values].sort((a, b) => a - b);
+  return s[Math.floor(s.length / 2)];
+}
+
 function emptySnapshot() {
   return {
     active: false,
@@ -149,8 +214,11 @@ function emptySnapshot() {
     bufferMs: null,
     sinkMs: null,
     baselineMs: null,
+    bufferTargetMs: null,
+    medianMs: null,
     driftMs: null,
     drifted: false,
+    settling: false,
     sampleSpec: null,
     resampleMethod: null,
     updatedAt: null,
@@ -158,25 +226,38 @@ function emptySnapshot() {
 }
 
 /**
- * Pure baseline / drift state machine. Feed it readings; it returns the log
+ * Pure target / drift state machine. Feed it readings; it returns the log
  * lines to emit. Kept free of timers and child processes so it is unit-testable.
+ *
+ * bufferTargetMs: tlength target (start_buffer_ms + pulseaudio offset_ms).
+ * When it is null the tracker falls back to the legacy behaviour of locking a
+ * baseline from a settled reading.
  */
 export function createAuxDriftTracker({
   thresholdMs = AUX_DRIFT_THRESHOLD_MS,
   healthyLogMs = AUX_DRIFT_HEALTHY_LOG_MS,
-  settleReadings = AUX_DRIFT_SETTLE_READINGS,
+  medianWindow = AUX_DRIFT_MEDIAN_WINDOW,
+  settleMs = AUX_DRIFT_SETTLE_MS,
+  bufferTargetMs = null,
 } = {}) {
   let snap = emptySnapshot();
+  let target = Number.isFinite(bufferTargetMs) ? bufferTargetMs : null;
+  let hist = [];
   let settleCount = 0;
   let lastHealthyLogAt = null;
   let inactiveReason = null;
+  let settleStartedAt = null;
+  let wasDrifted = false;
 
   function reset(reason) {
-    const hadState = snap.active || snap.baselineMs !== null || settleCount > 0;
+    const hadState = snap.active || snap.baselineMs !== null || hist.length > 0 || settleCount > 0;
     snap = emptySnapshot();
+    hist = [];
     settleCount = 0;
     lastHealthyLogAt = null;
     inactiveReason = reason || null;
+    settleStartedAt = null;
+    wasDrifted = false;
     return hadState;
   }
 
@@ -186,13 +267,28 @@ export function createAuxDriftTracker({
     snap.updatedAt = now;
   }
 
-  /** Resync: drop the baseline but keep monitoring; next settled reading re-locks it. */
-  function noteResync() {
-    snap.baselineMs = null;
+  /** Resync: playback restarts and the buffer refills; drop the window and settle again. */
+  function noteResync(now = Date.now()) {
+    hist = [];
+    settleCount = 0;
+    snap.medianMs = null;
     snap.driftMs = null;
     snap.drifted = false;
-    settleCount = 0;
+    if (target === null) snap.baselineMs = null;
     lastHealthyLogAt = null;
+    settleStartedAt = now;
+    wasDrifted = false;
+  }
+
+  /** Update the tlength target (for example when OwnTone reports a new offset_ms). */
+  function setBufferTargetMs(ms) {
+    target = Number.isFinite(ms) ? ms : null;
+  }
+
+  function referenceFor(reading) {
+    if (target === null) return snap.baselineMs;
+    // Like the servo: the tlength target plus the sink latency of this reading.
+    return round1(target + (reading.sinkMs || 0));
   }
 
   /**
@@ -200,8 +296,10 @@ export function createAuxDriftTracker({
    */
   function observe(reading, now = Date.now()) {
     const logs = [];
+    if (!snap.active) settleStartedAt = now;
     snap.active = true;
     snap.updatedAt = now;
+    snap.bufferTargetMs = target;
 
     const usable =
       reading &&
@@ -225,50 +323,71 @@ export function createAuxDriftTracker({
     snap.resampleMethod = reading.resampleMethod;
 
     if (!usable) {
-      // Corked or zero latency: keep the baseline, but do not compute drift
+      // Corked or zero latency: keep state, but do not compute drift
       // from a reading that does not reflect steady playback.
       snap.driftMs = null;
       snap.drifted = false;
       return logs;
     }
 
-    if (snap.baselineMs === null) {
-      if (settleCount < settleReadings) {
+    // Legacy fallback when no target is known: lock a baseline from a reading.
+    if (target === null && snap.baselineMs === null) {
+      if (settleCount < 1) {
         settleCount += 1;
         return logs;
       }
       snap.baselineMs = reading.totalMs;
-      snap.driftMs = 0;
-      snap.drifted = false;
-      lastHealthyLogAt = now;
-      logs.push(
-        "[AuxDrift] Baseline set: total=" + fmtMs(snap.baselineMs) +
-          " (buffer=" + fmtMs(reading.bufferMs) +
-          ", sink=" + fmtMs(reading.sinkMs) +
-          ", spec=" + (reading.sampleSpec || "unknown") +
-          ", resample=" + (reading.resampleMethod || "unknown") + ")"
-      );
-      return logs;
     }
 
-    const driftMs = round1(reading.totalMs - snap.baselineMs);
+    hist.push(reading.totalMs);
+    if (hist.length > medianWindow) hist.shift();
+    const med = round1(median(hist));
+    snap.medianMs = med;
+
+    const reference = referenceFor(reading);
+    snap.baselineMs = reference;
+    const driftMs = round1(med - reference);
     snap.driftMs = driftMs;
-    snap.drifted = Math.abs(driftMs) >= thresholdMs;
+
+    const settling = settleStartedAt !== null && now - settleStartedAt < settleMs;
+    snap.settling = settling;
+    const over = Math.abs(driftMs) >= thresholdMs;
+    // Need a full window before judging, and hold warnings during settling
+    // unless the buffer has clearly settled on target.
+    const warmedUp = hist.length >= medianWindow;
+    snap.drifted = warmedUp && over && !settling;
+
+    const refLabel = target === null
+      ? "baseline=" + fmtMs(reference)
+      : "target=" + fmtMs(reference) + " (buffer target=" + fmtMs(target) + " + sink=" + fmtMs(reading.sinkMs) + ")";
 
     if (snap.drifted) {
       logs.push(
         "[AuxDrift] WARN drift=" + fmtSigned(driftMs) +
-          " (total=" + fmtMs(reading.totalMs) +
-          " vs baseline=" + fmtMs(snap.baselineMs) +
+          " (median=" + fmtMs(med) +
+          " of last " + hist.length +
+          ", total=" + fmtMs(reading.totalMs) +
+          " vs " + refLabel +
           ", buffer=" + fmtMs(reading.bufferMs) +
           ", sink=" + fmtMs(reading.sinkMs) + ")"
       );
-    } else if (lastHealthyLogAt === null || now - lastHealthyLogAt >= healthyLogMs) {
+      wasDrifted = true;
+    } else if (wasDrifted && warmedUp && !over) {
+      wasDrifted = false;
+      lastHealthyLogAt = now;
+      logs.push(
+        "[AuxDrift] recovered: median=" + fmtMs(med) +
+          " drift=" + fmtSigned(driftMs) +
+          " (total=" + fmtMs(reading.totalMs) + " vs " + refLabel + ")"
+      );
+    } else if (!settling && warmedUp && (lastHealthyLogAt === null || now - lastHealthyLogAt >= healthyLogMs)) {
       lastHealthyLogAt = now;
       logs.push(
         "[AuxDrift] total=" + fmtMs(reading.totalMs) +
+          " median=" + fmtMs(med) +
           " drift=" + fmtSigned(driftMs) +
-          " (buffer=" + fmtMs(reading.bufferMs) +
+          " (vs " + refLabel +
+          ", buffer=" + fmtMs(reading.bufferMs) +
           ", sink=" + fmtMs(reading.sinkMs) + ")"
       );
     }
@@ -279,6 +398,7 @@ export function createAuxDriftTracker({
     observe,
     deactivate,
     noteResync,
+    setBufferTargetMs,
     snapshot: () => ({ ...snap }),
     inactiveReason: () => inactiveReason,
   };
@@ -336,9 +456,19 @@ export function createAuxDriftMonitor({
   now = () => Date.now(),
   tracker = createAuxDriftTracker(),
   onChange = null,
+  getBufferTargetMs = null,
 } = {}) {
   let inFlight = false;
   let lastErrorLoggedAt = -Infinity;
+
+  function refreshTarget() {
+    if (typeof getBufferTargetMs !== "function") return;
+    try {
+      tracker.setBufferTargetMs(getBufferTargetMs());
+    } catch {
+      // Keep the previous target.
+    }
+  }
 
   function shouldMonitor() {
     const playing = state?.owntone?.player?.state === "play";
@@ -380,6 +510,7 @@ export function createAuxDriftMonitor({
         emit(tracker.observe(null, t));
         return tracker.snapshot();
       }
+      refreshTarget();
       const { sinkInput } = selectOwntoneSinkInput(parseSinkInputs(text));
       emit(tracker.observe(readingFromSinkInput(sinkInput), now()));
       if (onChange) onChange();
@@ -390,7 +521,7 @@ export function createAuxDriftMonitor({
   }
 
   function noteResync() {
-    tracker.noteResync();
+    tracker.noteResync(now());
   }
 
   return {
