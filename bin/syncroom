@@ -252,7 +252,17 @@ import re, sys
 txt = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
 m = re.search(r'--device-name\s+"([^"]+)"', txt)
 if m:
-    print(m.group(1).strip())
+    name = m.group(1)
+    out = []
+    i = 0
+    while i < len(name):
+        if name[i] == chr(92) and i + 1 < len(name) and name[i + 1] in (chr(92), "$", chr(96)):
+            out.append(name[i + 1])
+            i += 2
+        else:
+            out.append(name[i])
+            i += 1
+    print("".join(out).strip())
 PY
 )"
   fi

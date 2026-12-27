@@ -163,7 +163,12 @@ export function updateSoloistDeviceNameScript(scriptPath, deviceName) {
   if (!re.test(orig)) {
     return { updated: false, reason: "flag_not_found" };
   }
-  const next = orig.replace(re, '$1"' + deviceName + '"');
+  // start-soloist.sh runs under zsh, where $, ` and \ are special inside double quotes.
+  const escaped = String(deviceName)
+    .replace(/\\/g, "\\\\")
+    .replace(/\$/g, "\\\$")
+    .replace(/`/g, "\\`");
+  const next = orig.replace(re, (_match, flag) => flag + '"' + escaped + '"');
   if (next === orig) {
     return { updated: true, unchanged: true };
   }

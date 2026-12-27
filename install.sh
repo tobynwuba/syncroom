@@ -129,7 +129,17 @@ import re, sys
 txt = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
 m = re.search(r'--device-name\s+"([^"]+)"', txt)
 if m:
-    print(m.group(1).strip())
+    name = m.group(1)
+    out = []
+    i = 0
+    while i < len(name):
+        if name[i] == chr(92) and i + 1 < len(name) and name[i + 1] in (chr(92), "$", chr(96)):
+            out.append(name[i + 1])
+            i += 2
+        else:
+            out.append(name[i])
+            i += 1
+    print("".join(out).strip())
 PY
 )"
   fi
@@ -205,7 +215,8 @@ txt = txt.replace("/Users/YOUR_USER/audio", prefix)
 txt = txt.replace("YOUR_USER", user)
 txt = txt.replace("/opt/homebrew/bin", brew_bin)
 txt = txt.replace("/usr/local/bin/node", node_bin)
-txt = txt.replace("SYNCROOM_DEVICE_NAME", dev_name)
+safe_name = dev_name.replace(chr(92), chr(92) * 2).replace("$", chr(92) + "$").replace(chr(96), chr(92) + chr(96))
+txt = txt.replace("SYNCROOM_DEVICE_NAME", safe_name)
 open(dest, "w", encoding="utf-8").write(txt)
 ' "${src}" "${dest}" "${USER}" "${PREFIX}" "${brew_bin}" "${NODE_BIN}" "${CONNECT_DEVICE_NAME}"
 }
@@ -215,26 +226,29 @@ append_self_airplay_excludes() {
   local comp_name local_host
   comp_name="$(scutil --get ComputerName 2>/dev/null || true)"
   local_host="$(scutil --get LocalHostName 2>/dev/null || true)"
-  python3 -c '
+  python3 - "${conf}" "${comp_name}" "${local_host}" <<'PY'
 import sys
 conf, comp_name, local_host = sys.argv[1:4]
 txt = open(conf, encoding="utf-8").read()
+marker = "# SYNCROOM_SELF_AIRPLAY_EXCLUDES"
+if marker not in txt:
+    sys.exit(0)
+quote = chr(34)
 names = []
 for raw in (comp_name, local_host):
-  n = (raw or "").strip().replace(""", "")
-  if n and n not in names:
-    names.append(n)
+    n = (raw or "").strip()
+    for ch in (quote, chr(92), "\r", "\n", "\t"):
+        n = n.replace(ch, "")
+    n = " ".join(n.split())
+    if n and n not in names:
+        names.append(n)
 blocks = []
 for n in names:
-  blocks.append("airplay "" + n + "" {
-	exclude = true
-}")
-replacement = "
-
-".join(blocks) if blocks else "# (no local ComputerName detected)"
-txt = txt.replace("# SYNCROOM_SELF_AIRPLAY_EXCLUDES", replacement)
+    blocks.append("airplay " + quote + n + quote + " {\n\texclude = true\n}")
+replacement = "\n\n".join(blocks) if blocks else "# (no local ComputerName detected)"
+txt = txt.replace(marker, replacement)
 open(conf, "w", encoding="utf-8").write(txt)
-' "${conf}" "${comp_name}" "${local_host}"
+PY
 }
 
 launch_agent_label() {
@@ -647,6 +661,11 @@ fi
 OWNTONE_CONF="${OWNTONE_PREFIX}/etc/owntone.conf"
 if [[ -f "${OWNTONE_CONF}" ]]; then
   info "  keeping existing ${OWNTONE_CONF}"
+  # A fresh install that stopped before writing the exclude block leaves the
+  # marker behind; finish it on the next run without touching other settings.
+  if grep -q '^# SYNCROOM_SELF_AIRPLAY_EXCLUDES$' "${OWNTONE_CONF}"; then
+    append_self_airplay_excludes "${OWNTONE_CONF}"
+  fi
 else
   [[ -f "${REPO_ROOT}/templates/owntone.conf.example" ]] \
     || die "missing templates/owntone.conf.example"
